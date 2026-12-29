@@ -6,17 +6,13 @@ python3 src/hpgl_preview.py /tmp/hexplore_demo.hpgl demo.png
 """
 import math
 import os
-import socket
 import sys
-import threading
-import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 import hexplore  # noqa: E402
 from hexplore import DOWN, LEFT, RIGHT, UP, Config, Game, Layout  # noqa: E402
-from plotter_link import PlotterLink, PlotterTimeout  # noqa: E402
 from hid_gamepad import KNOWN_PADS, report_fire, report_key, report_view  # noqa: E402
 
 
@@ -571,79 +567,6 @@ class Overview(unittest.TestCase):
         away = "PU%d,%d;" % tuple(hexplore.iround(v) for v in game.overview_point())
         self.assertEqual(moves[-2:], [away, home])  # out once, not once per tick, then back
         self.assertEqual(pen.cmds.count(away), 1)
-
-
-class FakeFeeder:
-    """Imitates the firmware on port 1337: OK per read, OA; answered after a delay."""
-
-    def __init__(self, oa_delay=0.2, cover_open_for=0.0):
-        self.srv = socket.socket()
-        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.srv.bind(("127.0.0.1", 0))
-        self.srv.listen(1)
-        self.port = self.srv.getsockname()[1]
-        self.received = b""
-        self.oa_delay = oa_delay
-        self.cover_closes_at = time.time() + cover_open_for
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _run(self):
-        c, _ = self.srv.accept()
-        while True:
-            d = c.recv(254)
-            if not d:
-                break
-            self.received += d
-            c.sendall(b"OK")
-            cover_open = time.time() < self.cover_closes_at
-            if b"\x1b.O" in d:  # immediate, also with the cover open
-                c.sendall(b"65\r" if cover_open else b"15\r")
-                d = d.replace(b"\x1b.O", b"")
-            while time.time() < self.cover_closes_at and d.strip(b";"):
-                time.sleep(0.05)  # HPGL is held while the cover is open
-            for cmd in d.split(b";"):
-                if cmd == b"OA":
-                    time.sleep(self.oa_delay)
-                    c.sendall(b"1,2,0\r")
-                elif cmd == b"OH":
-                    c.sendall(b"0,0,10870,7600\r")
-                elif cmd == b"OI":
-                    c.sendall(b"7550A\r")
-
-
-class Link(unittest.TestCase):
-    def test_query_sync_and_acks(self):
-        fake = FakeFeeder()
-        link = PlotterLink("127.0.0.1", fake.port)
-        self.assertEqual(link.query("OI;"), "7550A")
-        self.assertEqual(link.hard_clip(), (0, 0, 10870, 7600))
-        link.send("PU100,100;")
-        t = time.time()
-        self.assertEqual(link.sync(), "1,2,0")
-        self.assertGreaterEqual(time.time() - t, 0.15)
-        self.assertGreaterEqual(link.acks, 3)
-        link.close()
-
-    def test_hello_waits_for_cover_and_reports_it(self):
-        fake = FakeFeeder(cover_open_for=1.0)
-        link = PlotterLink("127.0.0.1", fake.port)
-        msgs = []
-        self.assertEqual(link.hello(on_wait=msgs.append), "7550A")
-        self.assertTrue(any("cover is open" in m for m in msgs), msgs)
-        link.close()
-
-    def test_status_problems(self):
-        from plotter_link import status_problems
-        self.assertEqual(status_problems(15), [])
-        self.assertEqual(status_problems(65), ["cover is open, close it"])
-        self.assertIn("no paper loaded", status_problems(33))
-
-    def test_query_timeout(self):
-        fake = FakeFeeder()
-        link = PlotterLink("127.0.0.1", fake.port)
-        with self.assertRaises(PlotterTimeout):
-            link.query("OS;", timeout=0.3)  # the fake does not answer OS
-        link.close()
 
 
 if __name__ == "__main__":

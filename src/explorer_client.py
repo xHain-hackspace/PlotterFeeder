@@ -3,17 +3,18 @@
 
 Find the keys, open the doors, get the sword, beat the monster, reach the
 chest. The maze is drawn hexagon by hexagon as you explore it. When a game is
-over the page is ejected and, after a button press, the next game starts on a
-new page with a new maze.
+over the page is ejected and the next game starts by itself on the new page with
+a new maze (with --no-eject: after a button press).
 
 The game runs here on the laptop (game logic in hexplore.py). The plotter only
 gets HPGL over the PlotterFeeder's WiFi port 1337; after drawing, the client
-waits for the plotter (OA;) before the player can move on.
+waits for the plotter (OA;) before the player can move on. If the connection
+breaks, it connects again and the same game goes on (see plotter_link.py).
 
-Controls: stick or d-pad / w a s d = move, button 4 / f or space = strike and
-start the next game, button 3 / v held = overview (the pen moves out of the
-way), q or Ctrl-C = quit. Walking into a monster with
-the sword starts the fight: press the button while the pen is on the monster.
+Controls: stick or d-pad / w a s d = move, button 4 / f or space = strike (and
+start the next game with --no-eject), button 3 / v held = overview (the pen moves
+out of the way), q or Ctrl-C = quit. Walking into a monster with the sword starts
+the fight: press the button while the pen is on the monster.
 
 usage:
   explorer_client.py                       # gamepad, game after game
@@ -37,12 +38,13 @@ import time
 import hexplore
 import hid_gamepad
 import manual
-from plotter_link import PlotterLink, PlotterTimeout
+from plotter_link import EventLog, PlotterLink, describe
 
 TICK = 0.06  # seconds per movement step while a direction is held
 DEADZONE = 0.5  # stick must be pushed this far to count
 KEY_HOLD = 0.3  # keyboard: a key press counts as held this long
 FIRE_BUTTON, VIEW_BUTTON = 3, 2  # pygame button numbers of button 4 (strike) and button 3 (overview)
+LOG_FILE = os.path.join("~", "hex_explorer.log")  # lost connections and errors, with date and time
 FIGHT_TICK = 0.7  # seconds the pen stays on each spot while fighting (dart game: 0.25)
 
 KEY_DIRS = {"w": hexplore.UP, "s": hexplore.DOWN, "a": hexplore.LEFT, "d": hexplore.RIGHT,
@@ -103,6 +105,20 @@ def with_fire(direction, fire, view=lambda: False):
     return get_key
 
 
+def after_release(get_key):
+    """Ignore what is still held from before, until everything has been let go once."""
+    released = [False]
+
+    def fresh_key():
+        key = get_key()
+        if not released[0] and key != "q":
+            released[0] = key == "x"
+            return "x"
+        return key
+
+    return fresh_key
+
+
 def open_hid_pad(quiet=False):
     """A pad known to hid_gamepad.py, or None (not connected, hidapi missing, no permission)."""
     found = hid_gamepad.find_pad()
@@ -150,8 +166,12 @@ def open_pad_input(index):
         pygame, pg_pad = open_gamepad(index)
         # button 4 strikes, button 3 shows the overview (pygame counts from 0)
         n = pg_pad.get_numbuttons()
-        return with_fire(lambda: gamepad_key(pygame, pg_pad),
-                         lambda: n > FIRE_BUTTON and pg_pad.get_button(FIRE_BUTTON),
+
+        def fire():
+            pygame.event.pump()  # the button as it is now, not as it was before the plotter was busy
+            return n > FIRE_BUTTON and pg_pad.get_button(FIRE_BUTTON)
+
+        return with_fire(lambda: gamepad_key(pygame, pg_pad), fire,
                          lambda: n > VIEW_BUTTON and pg_pad.get_button(VIEW_BUTTON))
     if pad is None:
         pad = open_hid_pad()
@@ -227,8 +247,11 @@ class Keyboard:
         self.key = "x"
 
     def key_now(self):
-        while select.select([sys.stdin], [], [], 0)[0]:
-            ch = sys.stdin.read(1).lower()
+        while select.select([self.fd], [], [], 0)[0]:
+            # not sys.stdin.read(): that hides further keys from select() in its own buffer
+            ch = os.read(self.fd, 1).decode("latin-1").lower()
+            if not ch:  # the terminal is gone
+                return "q"
             if ch in "wasdv":  # v = overview, held like a direction
                 self.key, self.until = ch, time.time() + KEY_HOLD
             elif ch == "q":
@@ -239,6 +262,11 @@ class Keyboard:
             else:
                 self.key = "x"
         return self.key if time.time() < self.until else "x"
+
+    def quit_on_q(self):
+        """While waiting for the plotter: q works like Ctrl-C."""
+        if self.key_now() == "q":
+            raise KeyboardInterrupt
 
 
 # --- output
@@ -260,23 +288,33 @@ class FilePen:
     def sync(self):
         pass
 
-    def finish(self, eject):
-        self.f.write("PU;SP0;" + ("PG;" if eject else ""))
-        self.f.flush()
+    def finish(self, eject, wait=True):
+        self.send("PU;SP0;" + ("PG;" if eject else ""))
+
+    def leave(self):
+        self.finish(eject=False)
 
     def close(self):
         self.f.close()
 
 
 class PlotterPen:
-    def __init__(self, host, port):
+    """The plotter for the game. Lost connections are dealt with in here: a call returns
+    when it is done, however long that takes."""
+
+    def __init__(self, host, port, log=None, idle=None, on_resume=None):
         print(f"Connecting to {host}:{port} ...")
-        self.link = PlotterLink(host, port)
+        self.mid_line = False  # "plotter drawing ..." is still without its end
+        self.link = PlotterLink(host, port, on_wait=self._say, log=log, idle=idle, on_resume=on_resume)
+
+    def _say(self, text):
+        print(("\n" if self.mid_line and not text.startswith("\n") else "") + text, flush=True)
+        self.mid_line = False
 
     def area(self):
         """Wait for a page, reset the plotter to its defaults and return the plot area."""
-        print("Plotter:", self.link.hello())
-        self.link.send("IN;")  # defaults (absolute coordinates, pen up); changes no stored settings
+        self._say(f"Plotter: {self.link.hello()}")
+        self.link.reset()
         return self.link.hard_clip()
 
     def send(self, hpgl):
@@ -285,20 +323,25 @@ class PlotterPen:
     def sync(self):
         t = time.time()
         print("  plotter drawing ...", end="", flush=True)
+        self.mid_line = True
         self.link.sync()
-        print(f" done ({time.time() - t:.1f}s)")
+        print(f"{'' if self.mid_line else '  plotter'} done ({time.time() - t:.1f}s)")
+        self.mid_line = False
 
-    def finish(self, eject):
-        """End of a game: put the pen away, wait until everything is drawn, eject the page."""
+    def finish(self, eject, wait=True):
+        """End of a game: put the pen away, wait until everything is drawn, eject the page.
+        With `wait`, return when the next page is ready to be drawn on."""
         self.link.send("PU;SP0;")
-        try:
-            self.link.sync(timeout=60)
-            if eject:
-                print("Ejecting the page.")
-                self.link.send("PG;")  # page feed; needs the plotter's automatic paper feed
-                self.link.status()  # answered at once: the ESP32 has passed the PG on
-        except (PlotterTimeout, OSError, ValueError):
-            pass
+        self.link.sync()
+        if eject:
+            self._say("Ejecting the page.")
+            self.link.eject(wait)
+
+    def leave(self):
+        """The player quits: put the pen away if the plotter can be reached right now."""
+        self._say("Putting the pen away.")
+        if not self.link.leave("PU;SP0;"):
+            self._say("No connection to the plotter. If the pen is still in the holder, put it away by hand.")
 
     def close(self):
         self.link.close()
@@ -315,11 +358,7 @@ def play(args):
     else:
         get_key, flush, kb = open_pad_input(args.pad), (lambda: None), None
 
-    pen = None
-    try:
-        pen = FilePen(args.dry_run) if args.dry_run else PlotterPen(args.host, args.port)
-        if args.dry_run:
-            print(f"Dry run, writing HPGL to {args.dry_run}")
+    def session(pen):
         print("w/a/s/d = move, f or space = strike, hold v = overview, q = quit." if kb else
               "Stick or D-pad = move, button 4 = strike, hold button 3 = overview, Ctrl-C = quit.")
         seed = args.seed
@@ -333,36 +372,68 @@ def play(args):
             games += 1
             print(f"\nGame {games}: seed {cfg.seed}, area {cfg.xmin:.0f},{cfg.ymin:.0f} - {cfg.xmax:.0f},{cfg.ymax:.0f}")
             over = play_one(cfg, pen, get_key, flush)
-            pen.finish(eject=bool(over) and not args.no_eject)
-            if not over or args.once:
-                break
-            print("\nPut in a new page if needed. Press " + ("f" if kb else "button 4") + " for the next game"
-                  + (" or space, q to quit." if kb else ", Ctrl-C to quit."))
-            flush()
-            if not wait_for_start(get_key):
-                break
-    except KeyboardInterrupt:
-        if pen:
-            pen.finish(eject=False)
+            if not over:
+                pen.leave()
+                return
+            pen.finish(eject=not args.no_eject, wait=not args.once)
+            if args.once:
+                return
+            if args.no_eject:  # starting by itself would draw on the old page
+                print("\nPut in a new page. Press " + ("f or space" if kb else "button 4") + " for the next game, "
+                      + ("q" if kb else "Ctrl-C") + " to quit.")
+                flush()
+                if not wait_for_start(get_key):
+                    return
+            else:
+                print("\nThe next game starts on the new page.")
+
+    try:
+        run_with_pen(args, session, idle=kb.quit_on_q if kb else None, on_resume=flush)
     finally:
         if kb:
             kb.restore()
+
+
+def run_with_pen(args, job, idle=None, on_resume=None):
+    """Open the plotter (or the --dry-run file), do job(pen) and leave the plotter tidy,
+    also after Ctrl-C and after an error."""
+    log = EventLog(os.path.expanduser(args.log))
+    pen = None
+    try:
+        try:
+            if args.dry_run:
+                print(f"Dry run, writing HPGL to {args.dry_run}")
+                pen = FilePen(args.dry_run)
+            else:
+                print(f"Lost connections and errors are logged in {log.path}")
+                pen = PlotterPen(args.host, args.port, log=log, idle=idle, on_resume=on_resume)
+            job(pen)
+        except KeyboardInterrupt:
+            print()
+            if pen:
+                pen.leave()
+        except Exception as e:
+            log(f"stopped by an error: {describe(e)}", e)
+            print(f"\nThe program stopped because of an error: {describe(e)}\nDetails are in {log.path}")
+            if pen:
+                pen.leave()
+            sys.exit(1)
+    except KeyboardInterrupt:  # pressed again while putting the pen away
+        print()
+    finally:
         if pen:
             pen.close()
 
 
 def plot_manual(args):
     """--manual: plot the instruction sheet instead of playing."""
-    pen = FilePen(args.dry_run) if args.dry_run else PlotterPen(args.host, args.port)
-    try:
+    def job(pen):
         area = pen.area() or (0, 0, 10870, 7600)
         print("Plotting the instructions ...")
         manual.plot_manual(pen, area)
-        pen.finish(eject=not args.no_eject)
-    except KeyboardInterrupt:
-        pen.finish(eject=False)
-    finally:
-        pen.close()
+        pen.finish(eject=not args.no_eject, wait=False)
+
+    run_with_pen(args, job)
 
 
 def wait_for_start(get_key):
@@ -379,6 +450,7 @@ def wait_for_start(get_key):
 def play_one(cfg, pen, get_key, flush):
     """One game. Returns hexplore.WON, hexplore.LOST, or None if the player quit."""
     game = hexplore.Game(cfg, pen)
+    get_key = after_release(get_key)  # keys still held from the last game do not count
 
     def tell():
         for m in game.messages:
@@ -421,7 +493,8 @@ def play_one(cfg, pen, get_key, flush):
             if r in (hexplore.NEW_TILE, hexplore.HURT, hexplore.FIGHT):
                 flush()
                 next_tick = time.time()
-            next_tick += TICK
+            # after a long wait (lost connection) go on at normal speed, do not catch up
+            next_tick = max(next_tick + TICK, time.time() - TICK)
             time.sleep(max(0.0, next_tick - time.time()))
     finally:
         print(f"Seed {cfg.seed} (replay with --seed {cfg.seed}).")
@@ -471,6 +544,8 @@ def main():
     ap.add_argument("--no-eject", action="store_true", help="keep the page in the plotter when the game ends")
     ap.add_argument("--manual", action="store_true",
                     help="plot the instruction sheet (English) instead of playing; no gamepad needed")
+    ap.add_argument("--log", metavar="FILE", default=LOG_FILE,
+                    help="where lost connections and errors are written (default: %(default)s)")
     ap.add_argument("--list", action="store_true", help="show gamepad input, do not connect")
     args = ap.parse_args()
     if args.list:

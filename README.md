@@ -52,7 +52,7 @@ Without `OTA_PASSWORD` the firmware accepts updates from anyone on the network a
 
 ## Hex Explorer
 
-A maze game on paper. The raised pen is the player: you steer it with a gamepad through a maze that the plotter draws piece by piece as you explore it. Find the keys, open the doors, take the sword, beat the monster and reach the treasure chest. When a game ends, the page is ejected as a souvenir and the next game starts on a fresh page.
+A maze game on paper. The raised pen is the player: you steer it with a gamepad through a maze that the plotter draws piece by piece as you explore it. Find the keys, open the doors, take the sword, beat the monster and reach the treasure chest. When a game ends, the page is ejected as a souvenir and the next game starts by itself on a fresh page.
 
 The game runs on a laptop (macOS or Linux, Python 3.9+). The ESP32 only passes HPGL through, so changing the game needs no flashing.
 
@@ -75,11 +75,13 @@ Nothing is ever erased, so every change adds ink: a picked-up item, a used key, 
 | | Gamepad | Keyboard (`--keyboard`) |
 |---|---|---|
 | Move | d-pad or left stick, 8 directions | `w` `a` `s` `d` |
-| Strike in a fight / start the next game | button 4 | `f` or space |
+| Strike in a fight (with `--no-eject` also: start the next game) | button 4 | `f` or space |
 | Overview: the pen moves to a corner while held, so the whole page can be seen | hold button 3 | hold `v` |
 | Quit | Ctrl-C in the terminal | `q` |
 
-The player slides along slanted walls, so holding one direction gets you through most passages. Quitting puts the pen away and does not eject the page.
+The player slides along slanted walls, so holding one direction gets you through most passages. Quitting puts the pen away and does not eject the page. It also works while the program waits for the plotter or for the connection.
+
+After a game, won or lost, the page is ejected and the next maze starts as soon as the new page is loaded, without a button press. A direction or button still held from the last game is ignored until you let go. With `--no-eject` the next game waits for button 4, so that it does not draw on the old page.
 
 ### What you need
 
@@ -119,7 +121,7 @@ Then start the game:
 .venv/bin/python src/explorer_client.py
 ```
 
-The client waits until the plotter is ready and tells you what is missing (cover open, no paper, VIEW state).
+The client waits until the plotter is ready and tells you what is missing (cover open, no paper, VIEW state, no connection).
 
 ### Options
 
@@ -128,8 +130,9 @@ The client waits until the plotter is ready and tells you what is missing (cover
 | `--keyboard` | play with the keyboard in the terminal instead of a gamepad |
 | `--once` | stop after one game (default: game after game) |
 | `--seed N` | use maze `N` for the first game |
-| `--no-eject` | keep the page in the plotter when a game ends |
+| `--no-eject` | keep the page in the plotter when a game ends; the next game starts with button 4 |
 | `--host H`, `--port P` | plotter address (default `192.168.4.1`, port `1337`); use `--host harryplotter` in station mode |
+| `--log FILE` | where lost connections and errors are written (default `~/hex_explorer.log`) |
 | `--dry-run FILE` | no plotter: write the HPGL to `FILE` |
 | `--manual` | plot the instruction sheet (English, one page) instead of playing; no gamepad needed |
 | `--list` | show what the gamepad sends, without connecting |
@@ -190,11 +193,12 @@ gamepad -> explorer_client.py -> hexplore.py (game logic, no I/O)
 - **[src/hexplore.py](src/hexplore.py)** holds the maze generator and the rules. It knows nothing about plotters or gamepads: it gets a direction per tick and writes HPGL to a `pen` object with `send(hpgl)` and `sync()`. That makes it testable and lets `--dry-run` write a file.
 - **[src/plotter_link.py](src/plotter_link.py)** talks to port 1337. The ESP32 answers `OK` for each piece of data it handed to the plotter and passes the plotter's replies back as lines ending in `\r`.
   - *Sync:* the plotter answers `OA;` only after everything before it has been drawn. The game sends `OA;` after each drawing and waits, so the player cannot run ahead of the pen.
-  - *Flow control:* while the plotter's buffer is full the ESP32 stops reading and TCP holds the sender back.
-  - *Status:* `ESC.O` is answered at once, even when the plotter holds all HPGL (cover open, no paper). The client uses it to tell the player what is wrong.
+  - *Flow control:* while the plotter's buffer (1024 bytes) is full the ESP32 stops reading and answers nothing. The client therefore never sends more than 800 bytes ahead of the pen; a few extra `OA;` tell it how far the pen is.
+  - *Status:* `ESC.O` is answered at once, even when the plotter holds all HPGL (cover open, no paper). The client uses it to tell the player what is wrong, and after `PG;` to see when the new page is loaded. An open cover, missing paper or a long drawing never count as an error.
+  - *Lost connection:* the client remembers everything the plotter has not confirmed with `OA;`. If the connection breaks, or nothing at all comes back for 10 s, it connects again for as long as it takes, clears what the plotter has not drawn yet (`ESC.J`, `ESC.K`; this also ends a half received label or line), takes the pen again and repeats the unconfirmed part. The same game goes on on the same page; a few lines may be drawn twice.
   - Send one query at a time and wait for its reply; several queries in one packet lose replies.
 - **[src/explorer_client.py](src/explorer_client.py)** reads the input, runs the game loop (one step every 60 ms while a direction is held), runs the fight and starts game after game.
-- The game only sends `SP`, `PU`, `PD`, `LB` (the instruction sheet also `SI`) and, between games, `IN` and `PG`, plus the queries `OA`, `OH`, `OI` and `ESC.O`. It never sends instructions that change the plotter's stored configuration.
+- The game only sends `SP`, `PU`, `PD`, `LB` (the instruction sheet also `SI`) and, between games, `IN` and `PG`, plus the queries `OA`, `OH`, `OI` and `ESC.O` and, to clear the plotter's input, `ESC.J` and `ESC.K`. It never sends instructions that change the plotter's stored configuration.
 - The plot area comes from the plotter (`OH;`), so the maze fits the loaded paper. The same seed gives a different maze on a different page size.
 
 ### Tuning
@@ -218,7 +222,7 @@ gamepad -> explorer_client.py -> hexplore.py (game logic, no I/O)
 .venv/bin/python -m unittest discover -s test/py
 ```
 
-The tests cover the hexagon math, the generator (600 seeds are checked for solvability, a bot plays 150 mazes to the end, another one does it with the eight gamepad directions only), the rules (walls, doors, hearts, fight), the gamepad report decoding and the connection against an imitated ESP32. They also write a played and a fully revealed maze to `/tmp/hexplore_demo.hpgl` and `/tmp/hexplore_full.hpgl` for `hpgl_preview.py`.
+The tests cover the hexagon math, the generator (600 seeds are checked for solvability, a bot plays 150 mazes to the end, another one does it with the eight gamepad directions only), the rules (walls, doors, hearts, fight), the gamepad report decoding, and whole games against an imitated ESP32 and plotter ([test/py/fake_plotter.py](test/py/fake_plotter.py)) that lose the connection in all kinds of places. They also write a played and a fully revealed maze to `/tmp/hexplore_demo.hpgl` and `/tmp/hexplore_full.hpgl` for `hpgl_preview.py`.
 
 - [src/probe_feedback.py](src/probe_feedback.py) checks what comes back from the plotter over port 1337 and writes a report to `/tmp`. The pen stays up. Use it first when the game does not get answers.
 - [src/hpgl_preview.py](src/hpgl_preview.py) renders HPGL (`PU`/`PD`, text with `LB`/`SI`) to a PNG; needs Pillow. Text is drawn with a monospace font at the plotter's spacing, so it shows the room it takes, not the exact letter shapes.
@@ -227,10 +231,12 @@ The tests cover the hexagon math, the generator (600 seeds are checked for solva
 
 - **`plotter not ready: cover is open` / `no paper loaded` / `in VIEW state`:** fix it at the plotter, the client continues by itself.
 - **No answer from the plotter at all:** run `src/probe_feedback.py --quick`. Only `OK` and no replies means the ESP32 runs an older firmware or the plotter's data-out line is not connected.
-- **Connection refused or timeout:** is the laptop in the `harryplotter` WiFi with a `192.168.4.x` address? The ESP32 serves one client at a time; reset it if an earlier client is stuck.
+- **`Connection to the plotter lost`:** leave the program running, it goes on with the same game once the connection is back. If the ESP32 restarted, press **button 2** while LEDs 1-3 are lit and check that the laptop is in the `harryplotter` WiFi again (macOS may have switched to another network). Each lost connection is written to `~/hex_explorer.log` with time, kind of error and the place in the code.
+- **`cannot reach 192.168.4.1`:** is the laptop in the `harryplotter` WiFi with a `192.168.4.x` address, and was button 2 pressed when the ESP32 started?
+- **`the ESP32 does not answer`:** it serves one client at a time and may hang on an earlier one. Press its reset button, then button 2.
 - **`No gamepad found`:** check `--list`. On macOS the terminal may need permission under Privacy & Security > Input Monitoring.
 - **The page is not ejected:** the plotter needs its automatic paper feed; with manual feed take the page out yourself and use `--no-eject`.
-- **The next game does not start after the eject:** the plotter waits for a new page.
+- **The next game does not start after the eject:** the plotter waits for a new page. Put paper in the tray and load it at the plotter.
 
 ## Testing Plotters via USB-Serial Adapters
 
