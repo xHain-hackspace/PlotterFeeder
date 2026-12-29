@@ -9,7 +9,17 @@ HP 7550A):
     lines ending in '\\r';
   - OA; is answered only after everything sent before it has been executed,
     so it works as a sync point;
-  - several queries in one go lose replies: ask one, wait, then the next.
+  - a query that arrives while the plotter still sends the reply to another one is
+    ignored, and the plotter shows I/O error 10 ("invalid output request").
+
+One query at a time: ESC.O is answered at once, OA; when the pen gets there, which can
+be the same moment. So to wait for a drawing, ask ESC.O until the plotter's buffer is
+empty, and only then OA;, which is now answered quickly. ESC.O and OA; are never on their
+way together, except when OA; stays unanswered for reply_timeout (cover opened just then).
+
+Damaged data: TCP delivers everything unchanged, but the serial line to the plotter has no
+such protection. After each drawing the plotter is asked for its errors (ESC.E for the
+line, OE; for HPGL). If something arrived damaged, the drawing is sent again.
 
 With the cover open (or no paper, or VIEW) the plotter holds all HPGL, including
 queries like OA;, but still answers ESC.O at once. All waiting here uses that to
@@ -29,7 +39,7 @@ string given to send() therefore has to be complete and start with its own
 absolute PU position (or be a plain SP, IN, PG).
 
 Only plotting and query instructions are meant to go through here, plus ESC.O
-(status), ESC.J and ESC.K (abort what is pending). Do not send configuration
+(status), ESC.E (errors), ESC.J and ESC.K (abort what is pending). Do not send configuration
 instructions (ESC.@, ESC.T, ...).
 """
 import datetime
@@ -44,7 +54,11 @@ DEFAULT_PORT = 1337
 ESC = "\x1b"
 
 WINDOW = 800  # bytes sent but not confirmed as drawn; the plotter stops the ESP32 at 944
-MARK = 400  # ask for a confirmation (OA;) when this much is unconfirmed
+MARK = 400  # while only moving: ask for a confirmation in passing when this much is unconfirmed
+
+ASK_STATUS, ASK_ERROR, ASK_POSITION = ESC + ".O", ESC + ".E", "OA;"
+LINE_DAMAGED = {11, 12, 13, 14, 15, 16, 18}  # ESC.E: what was sent did not arrive as it was. 10, 17: replies only
+HPGL_DAMAGED = {1, 2, 3}  # OE;: unknown instruction, wrong number of parameters, bad parameters
 
 # ESC.O extended status bits (HP 7550A manual, chapter 14)
 STATUS_PAGE_USED = 2  # a pen was down on this page
@@ -55,8 +69,10 @@ NUMBER = r"-?\d+(?:\.\d+)?"
 STATUS_REPLY = re.compile(r"\d+")
 POSITION_REPLY = re.compile(rf"{NUMBER},{NUMBER},[01]")  # OA;
 AREA_REPLY = re.compile(rf"{NUMBER}(?:,{NUMBER}){{3}}")  # OH;
+ERROR_REPLY = re.compile(r"\d\d?")  # ESC.E and OE;
 MODEL_REPLY = re.compile(r"[^,]*[A-Za-z][^,]*")  # OI;
 PEN_CHOICE = re.compile(r"(?:PU;)?SP(\d*);")
+PEN_MOVE = re.compile(r"PU(-?\d+,-?\d+);")
 
 RESTART_HELP = ("if the ESP32 restarted, press button 2 on it while LEDs 1-3 are lit and check that "
                 "the laptop is in its WiFi again")
@@ -109,6 +125,10 @@ class LinkDown(Exception):
     """This TCP connection is of no use any more."""
 
 
+class Stuck(LinkDown):
+    """The connection works, but the plotter has to be cleared and set up again (resync)."""
+
+
 class Connection:
     """One TCP connection: sends text, splits what comes back into acks and lines.
     Raises LinkDown for every way a connection can end, including silence."""
@@ -116,6 +136,7 @@ class Connection:
     def __init__(self, host, port, connect_timeout, silent_after):
         try:
             self.sock = socket.create_connection((host, port), timeout=connect_timeout)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # do not hold back small packets
         except OSError as e:
             raise LinkDown("cannot connect") from e
         self.sock.settimeout(silent_after)  # never reached in sendall unless the connection is dead
@@ -176,8 +197,11 @@ class PlotterLink:
     on_resume()     is called after a lost connection was replaced
     """
     silent_after = 10.0  # seconds without any answer until a connection counts as dead
-    check_every = 3.0  # seconds between two ESC.O while waiting
-    lost_after = 6  # so many ESC.O in a row say "nothing to do" while a reply is missing: it got lost
+    poll_every = 0.1  # between two ESC.O while the plotter draws (the manual's advice)
+    reply_timeout = 3.0  # seconds until a missing reply is looked into
+    check_every = 1.0  # between two ESC.O after that
+    lost_after = 2  # so many ESC.O in a row say "nothing to do" while a reply is missing: it got lost
+    draw_attempts = 3  # how often something that arrives damaged is sent
     connect_timeout = 5.0
     retry_pause = 2.0
     remind_every = 30.0  # repeat what the user can do about a lost connection
@@ -192,35 +216,43 @@ class PlotterLink:
         self.on_resume = on_resume or (lambda: None)
         self.conn = None
         self.journal = []  # HPGL sent, but not confirmed as drawn
-        self.mark = None  # an OA; is on its way that confirms this many journal entries
+        self.asked, self.asked_cmd = None, None  # reply pattern and text of the one query on its way
+        self.checking = False  # an ESC.O is on its way because the reply to `asked` is late
+        self.background = None  # what to do with the reply when nobody waits for it, see _follow_up
+        self.reply = None  # the last reply to a query
         self.pen = None  # pen selected by the confirmed HPGL
+        self.pen_at = None  # where the confirmed HPGL left the pen, "x,y"
+        self.resync_wanted = False
         self.position = None  # last OA; reply
         self.in_use = False  # the plotter works for us: nothing in its buffer is from others
         self.last_status = None
-        self.status_seen = time.monotonic()
+        self.heard_at = time.monotonic()  # when the plotter itself last answered
         self.idle_count = 0
         self.page_loaded = False
         self.reported = None  # last problem shown to the user
-        self.want, self.reply = None, None  # reply pattern of the query being asked
         self._connect_until_it_works()
 
     # --- receiving
     def _pump(self, timeout=0.0):
         """Take in what has arrived, waiting at most `timeout` seconds."""
         for line in self.conn.read(timeout):
-            if STATUS_REPLY.fullmatch(line):
+            self.heard_at = time.monotonic()
+            if self.asked and self.asked.fullmatch(line) and not (
+                    self.checking and self.asked is ERROR_REPLY and int(line) >= STATUS_BUFFER_EMPTY):
+                self.reply, self.asked = line, None
+                if self.asked_cmd == ASK_STATUS:
+                    self._take_status(int(line))
+                elif self.asked_cmd == ASK_POSITION:
+                    self.position = line
+            elif self.checking and STATUS_REPLY.fullmatch(line):
+                self.checking = False
                 self._take_status(int(line))
-            elif POSITION_REPLY.fullmatch(line):
-                self.position = line
-                if self.mark is not None:
-                    self._confirm(self.mark)
-                    self.mark = None
-            elif self.want and self.want.fullmatch(line):
-                self.reply = line
             # anything else is a late reply to something nobody waits for any more
+        if self.background and self.asked is None:
+            self._follow_up()
 
     def _take_status(self, st):
-        self.last_status, self.status_seen = st, time.monotonic()
+        self.last_status = st
         self.page_loaded |= bool(st & STATUS_PAGE_LOADED)
         problems = "; ".join(status_problems(st))
         self.idle_count = 0 if problems or not st & STATUS_BUFFER_EMPTY else self.idle_count + 1
@@ -236,29 +268,81 @@ class PlotterLink:
             m = PEN_CHOICE.match(hpgl)
             if m:
                 self.pen = m.group(1) or "0"
+            if hpgl == "PG;":
+                self.pen_at = None
+            for place in PEN_MOVE.findall(hpgl):
+                self.pen_at = place
         del self.journal[:n]
 
-    def _wait(self, done, again=None):
-        """Until done(). Asks for the status now and then; that shows what holds the plotter
-        up and whether the connection is alive. again() repeats a request that got lost."""
-        self.idle_count, patience = 0, self.lost_after
+    # --- asking, one query at a time
+    def _put(self, cmd, pattern):
+        self.asked, self.asked_cmd = pattern, cmd
+        self.checking = False
+        self.conn.send(cmd)
+
+    def _ask(self, cmd, pattern):
+        """Send a query and wait for the reply, for as long as the plotter has a reason."""
+        self._finish()
+        self._put(cmd, pattern)
+        self._await()
+        return self.reply
+
+    def _finish(self):
+        """Wait for the query that is still on its way, if any."""
+        if self.background == "status":
+            self.background = "nothing"  # no OA; after it
+        self._await()
+
+    def _await(self):
+        """Until the reply is there. If it takes long, find out why: the plotter is held up
+        (cover, paper), the reply got lost, or the plotter is off."""
         started = time.monotonic()
-        next_check = started + self.check_every
-        while not done():
+        next_check = started + self.reply_timeout
+        self.idle_count, patience, repeated = 0, self.lost_after, False
+        while self.asked:
+            if self.resync_wanted:
+                raise Stuck("a resync is wanted")
             self.idle()
             self._pump(0.05)
             now = time.monotonic()
-            if now - max(started, self.status_seen) > self.check_every + self.silent_after:
+            if not self.asked or now < next_check:
+                continue
+            next_check = now + self.check_every
+            if now - max(started, self.heard_at) > self.reply_timeout + self.silent_after:
                 self._report("the ESP32 answers but the plotter does not: is it switched on, in REMOTE "
                              "and connected?")
-            if again and self.idle_count >= patience and not done():
-                self.log("a reply of the plotter got lost, asking again")
-                again()
-                self.idle_count = 0
-                patience *= 2  # in case it was only slow
-            if now >= next_check:
-                self.conn.send(ESC + ".O")  # answered at once, even while HPGL is held
-                next_check = now + self.check_every
+            if self.conn.asked_at is not None:
+                continue  # not even the ESP32 has answered: it is busy, or Connection.read() gives up soon
+            if self.asked_cmd.startswith(ESC):  # these are answered at once
+                self.log(f"no reply to {self.asked_cmd!r}, asking again")
+                next_check = now + self.reply_timeout
+                self._put(self.asked_cmd, self.asked)
+            elif self.idle_count < patience:
+                self.checking = True
+                self.conn.send(ASK_STATUS)
+            elif repeated:
+                raise Stuck(f"no reply to {self.asked_cmd!r} although the plotter has nothing to do")
+            else:
+                self.log(f"the reply to {self.asked_cmd!r} got lost, asking again")
+                self._put(self.asked_cmd, self.asked)
+                self.idle_count, patience, repeated = 0, 2 * patience, True  # in case it was only slow
+
+    def _follow_up(self):
+        """The reply to a query sent by _confirm_in_passing() is there."""
+        what, self.background = self.background, None
+        if what == "status" and self.idle_count:  # buffer empty and nothing sent since
+            self.background = len(self.journal)
+            self._put(ASK_POSITION, POSITION_REPLY)
+        elif isinstance(what, int):
+            self._confirm(what)
+
+    def _confirm_in_passing(self):
+        """While the pen only moves nobody waits for the plotter, but the moves have to be
+        confirmed now and then. Damaged moves do no harm: the next one is absolute again."""
+        if (self.asked is None and sum(map(len, self.journal)) >= MARK
+                and all(PEN_MOVE.fullmatch(hpgl) for hpgl in self.journal)):
+            self.background = "status"
+            self._put(ASK_STATUS, STATUS_REPLY)
 
     def _pause(self, seconds):
         until = time.monotonic() + seconds
@@ -330,40 +414,63 @@ class PlotterLink:
 
     def _take_over(self):
         """On a new connection: wait until the ESP32 serves it, then go on where we were."""
-        self.mark = None
-        self._ask_status()
+        self._forget_queries()
+        self.resync_wanted = False  # this is one
         if self.in_use:
             self._send_again()
+        else:
+            self._ask_status()
+
+    def _forget_queries(self):
+        self.asked, self.checking, self.background = None, False, None
 
     def _clear_plotter(self):
-        """Drop what the plotter has not executed, replies on their way and half received instructions."""
-        self.mark = None
+        """Drop what the plotter has not executed, replies on their way, half received
+        instructions and old errors."""
+        self._forget_queries()
         self.conn.send(ESC + ".J" + ESC + ".K")
         self._ask_status()  # answered after that
+        if any("LB" in hpgl for hpgl in self.journal):
+            self.conn.send("\x03;")  # should ESC.K not have ended a label
+        if not status_problems(self.last_status):  # else OE; would have to wait
+            self._errors()
+
+    def _errors(self):
+        """(I/O error, HPGL error) since the last time; 0 = none. Asking also clears the plotter's display."""
+        line = int(self._ask(ASK_ERROR, ERROR_REPLY))
+        return line, int(self._ask("OE;", ERROR_REPLY))
 
     def _send_again(self):
+        """Clear the plotter, then take the pen, go to where it was and repeat what is unconfirmed."""
         self._clear_plotter()
         text = ""
-        if any("LB" in hpgl for hpgl in self.journal):
-            text += "\x03;"  # should ESC.K not have ended a label
-        for hpgl in self.journal + ["PD"]:
-            if PEN_CHOICE.match(hpgl) or hpgl == "IN;":
-                break
-            if "PD" in hpgl or "LB" in hpgl:  # draws before it selects a pen
-                if self.pen is not None:
-                    text += f"PU;SP{self.pen};"
-                break
+        first = self.journal[0] if self.journal else ""
+        if self.pen is not None and not PEN_CHOICE.match(first) and first != "IN;":
+            text += f"PU;SP{self.pen};"
+            if self.pen_at and self.pen != "0":
+                text += f"PU{self.pen_at};"
         text += "".join(self.journal)
         if text:
             self.conn.send(text)
-        if self.journal:
-            self._send_mark()
+
+    def _resync(self):
+        self.resync_wanted = False
+        if self.in_use:
+            self._send_again()
+        else:
+            self._clear_plotter()
 
     def _steady(self, action):
         """Do something that can simply be repeated on a new connection."""
         while True:
             try:
+                if self.resync_wanted:
+                    self._resync()
                 return action()
+            except Stuck as e:
+                self.log(f"setting the plotter up again: {e}; "
+                         f"{sum(map(len, self.journal))} bytes unconfirmed, last status {self.last_status}")
+                self.resync_wanted = True
             except LinkDown as e:
                 self._connect_until_it_works(e)
 
@@ -374,58 +481,63 @@ class PlotterLink:
         self.journal.append(hpgl)
         try:
             self.conn.send(hpgl)
-            if self.mark is None and sum(map(len, self.journal)) >= MARK:
-                self._send_mark()
+            if self.background == "status":
+                self.background = "nothing"  # its answer says nothing about this HPGL
+            self._confirm_in_passing()
         except LinkDown as e:
             self._connect_until_it_works(e)  # sends the journal, with this at its end
 
     def _make_room(self, n):
         self._pump()
-        while self.journal and sum(map(len, self.journal)) + n > WINDOW:
-            self._wait_for_mark()
+        if self.journal and sum(map(len, self.journal)) + n > WINDOW:
+            self._drain()
 
-    def _send_mark(self):
-        self.conn.send("OA;")
-        self.mark = len(self.journal)
-
-    def _wait_for_mark(self):
-        if self.mark is None:
-            self._send_mark()
-        self._wait(lambda: self.mark is None, again=self._send_again_and_mark)
-
-    def _send_again_and_mark(self):
-        self._send_again()
-        if self.mark is None:
-            self._send_mark()
+    def _drain(self):
+        """Wait until everything sent has been executed and make sure that it arrived undamaged."""
+        for attempt in range(1, self.draw_attempts + 1):
+            self._finish()
+            while status_problems(self._ask_status()) or not self.last_status & STATUS_BUFFER_EMPTY:
+                self._pause(self.poll_every)
+            self._ask(ASK_POSITION, POSITION_REPLY)
+            line, hpgl = self._errors()
+            if line or hpgl:
+                self.log(f"the plotter reports I/O error {line}, HPGL error {hpgl} (0 = none) after "
+                         f"{''.join(self.journal)[:200]!r}")
+            if not self.journal or not (line in LINE_DAMAGED or hpgl in HPGL_DAMAGED):
+                break
+            if attempt == self.draw_attempts:
+                self.on_wait(f"  The plotter still reports errors after {attempt} attempts, going on.")
+                break
+            self.on_wait("  Something arrived damaged at the plotter, drawing it again.")
+            self._send_again()
+        self._confirm(len(self.journal))
 
     def sync(self):
         """Block until the plotter has executed everything sent so far. Returns 'x,y,pen'."""
-        def go():
-            self._pump()
-            if self.mark is not None:  # one query at a time
-                self._wait_for_mark()
-            self._wait_for_mark()
-            return self.position
-        return self._steady(go)
+        self._steady(self._drain)
+        return self.position
+
+    def request_resync(self):
+        """Have the plotter set up again at the next chance. Also ends a wait that hangs. Only
+        sets a flag, so it can be called from idle()."""
+        self.resync_wanted = True
+
+    def attend(self):
+        """Do a requested resync now. True if there was one."""
+        if not self.resync_wanted:
+            return False
+        self._steady(lambda: None)
+        self.sync()
+        return True
 
     def query(self, cmd, pattern):
         """Send one output instruction and return the reply line that matches."""
-        def ask():
-            self.reply, self.want = None, pattern
-            self.conn.send(cmd)
-
-        def go():
-            ask()
-            self._wait(lambda: self.reply is not None, again=ask)
-            self.want = None
-            return self.reply
-        self.sync()
-        return self._steady(go)
+        if self.journal:
+            self.sync()
+        return self._steady(lambda: self._ask(cmd, pattern))
 
     def _ask_status(self):
-        self.last_status = None
-        self.conn.send(ESC + ".O")
-        self._wait(lambda: self.last_status is not None)
+        self._ask(ASK_STATUS, STATUS_REPLY)
         return self.last_status
 
     def status(self):
@@ -490,15 +602,17 @@ class PlotterLink:
         until = time.monotonic() + timeout
         try:
             self.conn.send(hpgl)
-            self._pump()
-            self.last_status = None
-            self.conn.send(ESC + ".O")
-            while self.last_status is None and time.monotonic() < until:
+            self.background = "nothing" if self.asked else None
+            while self.asked and time.monotonic() < until - timeout / 2:  # one query at a time
+                self._pump(0.1)
+            self.background = None
+            self._put(ASK_STATUS, STATUS_REPLY)
+            while self.asked and time.monotonic() < until:
                 self._pump(0.1)
         except LinkDown as e:
             self._drop(e)
             return False
-        return self.last_status is not None
+        return self.asked is None
 
     @property
     def acks(self):

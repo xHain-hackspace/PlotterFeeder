@@ -28,7 +28,7 @@ from fake_plotter import FakeESP, FakePlotter  # noqa: E402
 from plotter_link import AREA_REPLY, EventLog, PlotterLink, status_problems  # noqa: E402
 from test_hexplore import A4, RecordingPen, play_through  # noqa: E402
 
-FAST = dict(silent_after=0.4, check_every=0.1, connect_timeout=1.0, retry_pause=0.02, remind_every=0.5,
+FAST = dict(silent_after=0.4, check_every=0.1, reply_timeout=0.3, poll_every=0.01, connect_timeout=1.0, retry_pause=0.02, remind_every=0.5,
             status_pause=0.05, page_timeout=1.0)
 
 
@@ -170,6 +170,107 @@ class Link(LinkTest):
         link = self.link(esp)
         self.assertEqual(link.hello(), "7550A")
         self.assertEqual([c for c in esp.plotter.executed if c.startswith("LB")], [])
+
+
+class PlotterErrors(LinkTest):
+    def test_queries_never_overlap(self):
+        """Drawings of all lengths, also as long as the time between two checks."""
+        plotter = FakePlotter()
+        link = self.link(FakeESP(plotter))
+        link.hello()
+        for i in range(60):
+            plotter.times["PD"] = 0.005 * i
+            link.send(f"PU1,1;PD{i},2;PU;")
+            link.sync()
+        for i in range(400):
+            link.send(f"PU{i},{i};")
+            time.sleep(0.004)
+        link.sync()
+        self.assertEqual((plotter.io_errors, self.logged), ([], []))
+
+    def test_moves_are_confirmed_in_passing(self):
+        link = self.link(FakeESP())
+        link.hello()
+        with mock.patch.object(link, "_drain", lambda: self.fail("the player had to wait")):
+            for i in range(300):
+                link.send(f"PU{i},{i};")
+                time.sleep(0.01)
+
+    def damaged_once(self, cmd, damaged):
+        """What is on the page if `cmd` arrives as `damaged` the first time."""
+        plotter = FakePlotter()
+        link = self.link(FakeESP(plotter))
+        link.hello()
+        link.send("SP1;")
+        link.sync()
+        todo = [1]
+
+        def garble(data):
+            if cmd in data and todo:
+                todo.pop()
+                return data.replace(cmd, damaged)
+            return data
+        plotter.garble = garble
+        link.send("PU5,5;PD66,66;PU;")
+        link.sync()
+        self.assertEqual(todo, [])
+        self.assertIn("PD66,66", plotter.pages[0])
+        return link
+
+    def test_damaged_line_is_drawn_again(self):
+        self.damaged_once(b"PD66", b"PD\x7f6")
+        self.said("drawing it again")
+        self.assertIn("I/O error 15, HPGL error 1", self.logged[0])
+
+    def test_damaged_query_is_asked_again(self):
+        self.damaged_once(b"OA;", b"\x7fA;")
+
+    def test_an_error_that_stays_does_not_stop_the_game(self):
+        plotter = FakePlotter()
+        link = self.link(FakeESP(plotter))
+        link.hello()
+        plotter.garble = lambda data: data.replace(b"PD66", b"PD\x7f6")
+        link.send("PU5,5;PD66,66;PU;")
+        link.sync()
+        self.said("still reports errors")
+
+    def test_reply_error_alone_draws_nothing_twice(self):
+        plotter = FakePlotter()
+        link = self.link(FakeESP(plotter))
+        link.hello()
+        plotter.io_error = 10  # e.g. from the buttons on the ESP32
+        link.send("PU5,5;PD6,6;PU;")
+        link.sync()
+        self.assertEqual(plotter.pages[0].count("PD6,6"), 1)
+
+    def test_resync_ends_a_hanging_wait(self):
+        plotter = FakePlotter()
+        link = self.link(FakeESP(plotter))
+        link.hello()
+        link.send("SP1;PU7,7;")
+        link.sync()
+        plotter.lose_replies = 1
+        link.reply_timeout = 60  # it would wait this long
+        threading.Timer(0.3, link.request_resync).start()
+        t = time.time()
+        link.send("PU5,5;PD6,6;PU;")
+        link.sync()
+        self.assertLess(time.time() - t, 3)
+        self.assertEqual(plotter.pages[0][-6:], ["PU", "SP1", "PU7,7", "PU5,5", "PD6,6", "PU"])
+
+    def test_resync_brings_back_pen_and_position(self):
+        plotter = FakePlotter()
+        link = self.link(FakeESP(plotter))
+        link.hello()
+        link.send("SP1;PU7,7;")
+        link.sync()
+        self.assertFalse(link.attend())
+        plotter.feed(b"PU9,9;SP2;LBnoise")  # not from us
+        plotter.hpgl_error = 1
+        link.request_resync()
+        self.assertTrue(link.attend())
+        self.assertEqual(plotter.pages[0][-3:], ["PU", "SP1", "PU7,7"])
+        self.assertEqual(plotter.hpgl_error, 0)
 
 
 class LostConnection(LinkTest):
@@ -348,7 +449,9 @@ class WholeGame(LinkTest):
         self.assertEqual(esp.plotter.pages[0][-1], "SP0")
 
     def test_good_connection(self):
-        self.check(None, 1)
+        plotter = FakePlotter()
+        self.check(None, 1, plotter)
+        self.assertEqual((plotter.io_errors, self.logged), ([], []))
 
     def test_cut_at_random_places(self):
         for seed in range(4):
@@ -361,6 +464,21 @@ class WholeGame(LinkTest):
                     if any(started) and rng.random() < 0.06:
                         return rng.randint(0, len(data))
                 self.check(cut, 5)
+
+    def test_damaged_at_random_places(self):
+        """Everything ends up on the page. Damaged lines may be there in addition."""
+        for seed in range(2):
+            with self.subTest(seed):
+                rng = random.Random(seed)
+                plotter = FakePlotter()
+                esp = FakeESP(plotter)
+                pen = self.pen(esp)
+                plotter.garble = lambda data: bytes(0x7f if rng.random() < 0.0015 else b for b in data)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.play(pen)
+                    pen.finish(eject=False)
+                self.assertIn(15, plotter.io_errors)
+                self.assertEqual(self.expected() - self.ink(plotter.pages[0]), set())
 
     def test_cut_in_every_label(self):
         seen = set()
@@ -474,7 +592,7 @@ class GameAfterGame(LinkTest):
             argv = ["x", "--host", "127.0.0.1", "--port", str(esp.port), "--log", os.path.join(tmp, "log")] + argv
             out = io.StringIO()
             with mock.patch.object(sys, "argv", argv), mock.patch.object(ec, "play_one", play_one), \
-                    mock.patch.object(ec, "open_pad_input", lambda i: keys), contextlib.redirect_stdout(out):
+                    mock.patch.object(ec, "open_pad_input", lambda i, on_replug: (keys, lambda: None)), contextlib.redirect_stdout(out):
                 try:
                     ec.main()
                 except SystemExit as e:
@@ -564,6 +682,112 @@ class GameAfterGame(LinkTest):
         get_key = ec.after_release(lambda: next(keys))
         self.assertEqual([get_key() for _ in range(7)], ["x", "x", "x", "x", "x", "w", "f"])
         self.assertEqual(ec.after_release(lambda: "q")(), "q")
+
+
+class FakePad:
+    """Stands for PygamePad and ReplugHidPad."""
+
+    def __init__(self):
+        self.there, self.fires, self.held = True, False, "w"
+
+    def refresh(self):
+        return self.there
+
+    def key(self):
+        return self.held
+
+    def fire(self):
+        return self.fires
+
+    def view(self):
+        return False
+
+
+class Replug(LinkTest):
+    def test_pad_input(self):
+        pad, calls = FakePad(), []
+        p = ec.PadInput(pad, lambda: calls.append(1))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(p.get_key(), "w")
+            pad.there = False
+            self.assertEqual([p.get_key(), p.get_key()], ["x", "x"])
+            self.assertEqual(calls, [])
+            pad.there, pad.fires = True, True
+            self.assertEqual([p.get_key(), p.get_key()], ["f", "w"])
+        self.assertEqual(calls, [1])
+        self.assertEqual(out.getvalue().count("gone"), 1)
+
+    def test_pygame_pad(self):
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        try:
+            import pygame
+        except ImportError:
+            self.skipTest("no pygame")
+        pygame.init()
+
+        class Joystick:
+            def __init__(self, index):
+                if index == 9:
+                    raise pygame.error("not ready")
+                self.index = index
+
+            def get_instance_id(self):
+                return 100 + self.index
+        post = lambda kind, **kw: pygame.event.post(pygame.event.Event(kind, **kw))  # noqa: E731
+        with mock.patch.object(ec, "open_gamepad", lambda i: (pygame, Joystick(i))), \
+                mock.patch.object(pygame.joystick, "Joystick", Joystick):
+            pad = ec.PygamePad(0)
+            post(pygame.JOYDEVICEREMOVED, instance_id=555)  # another one
+            self.assertTrue(pad.refresh())
+            post(pygame.JOYDEVICEREMOVED, instance_id=100)
+            self.assertFalse(pad.refresh())
+            post(pygame.JOYDEVICEADDED, device_index=9)
+            self.assertFalse(pad.refresh())
+            post(pygame.JOYDEVICEADDED, device_index=1)
+            self.assertTrue(pad.refresh())
+            self.assertEqual(pad.pad.get_instance_id(), 101)
+
+    def test_hid_pad(self):
+        class Dead:
+            def read(self):
+                raise OSError("read error")
+
+            def close(self):
+                pass
+        new = mock.Mock()
+        found = [None, new]
+        with mock.patch.object(ec, "open_hid_pad", lambda quiet: found.pop(0)):
+            pad = ec.ReplugHidPad(Dead())
+            pad.search_every = 0
+            self.assertEqual([pad.refresh() for _ in range(3)], [False, False, True])
+        self.assertIs(pad.pad, new)
+
+    def test_replug_checks_the_plotter(self):
+        """In the middle of a game: pull the pad, plug it in again."""
+        esp = FakeESP()
+        pad, polls = FakePad(), []
+        pad.held = "x"
+
+        def refresh():
+            polls.append(1)
+            pad.there = not 20 < len(polls) < 40
+            if len(polls) > 60:
+                raise KeyboardInterrupt
+            return pad.there
+        pad.refresh = refresh
+
+        def open_pad(index, on_replug):
+            p = ec.PadInput(pad, on_replug)
+            return p.get_key, lambda: None
+        out = io.StringIO()
+        with mock.patch.object(ec, "open_pad_input", open_pad), mock.patch.object(ec, "TICK", 0.001), \
+                contextlib.redirect_stdout(out), \
+                mock.patch.object(sys, "argv", ["x", "--host", "127.0.0.1", "--port", str(esp.port), "--log", os.devnull]):
+            ec.main()
+        self.assertIn("The gamepad is back", out.getvalue())
+        self.assertIn("Plotter checked", out.getvalue())
+        self.assertEqual(esp.plotter.escapes.count("K"), 2)  # hello and the resync
 
 
 class Terminal(unittest.TestCase):

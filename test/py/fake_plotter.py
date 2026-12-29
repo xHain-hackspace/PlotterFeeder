@@ -2,7 +2,9 @@
 
 FakePlotter takes bytes like the HP 7550A: HPGL goes through a 1024 byte buffer
 and is executed one after the other, ESC. instructions are handled at once. It
-keeps what was drawn on each page. FakeESP is the port 1337 loop of the firmware:
+keeps what was drawn on each page. Its replies take time on the serial line, and an
+output request that comes in meanwhile is ignored and sets I/O error 10, as the manual
+says (chapter 13 and ESC.E in chapter 14). FakeESP is the port 1337 loop of the firmware:
 one client at a time, "OK" per piece, waits while the plotter's buffer is full.
 Both keep running when the connection breaks, like the real ones.
 """
@@ -38,6 +40,11 @@ class FakePlotter:
         self.executed = []  # everything, over all pages
         self.escapes = []
         self.peak = 0
+        self.char_time = 0.001  # seconds per character of a reply, 9600 baud
+        self.sending_until = 0.0
+        self.io_error, self.hpgl_error = 0, 0  # answers to ESC.E and OE;
+        self.io_errors = []  # all that happened
+        self.garble = None  # garble(data) returns what arrives over the serial line, DEL for a damaged byte
         self.reply = lambda data: None
         threading.Thread(target=self._execute, daemon=True).start()
 
@@ -46,9 +53,27 @@ class FakePlotter:
         with self.lock:
             return BUFFER - len(self.buffer) - len(self.partial)
 
+    def _io_fault(self, number):
+        self.io_error = number
+        self.io_errors.append(number)
+
+    def answer(self, data):
+        """Send a reply, unless the one before is still on the line."""
+        with self.lock:
+            now = time.monotonic()
+            if now < self.sending_until:
+                self._io_fault(10)
+                return
+            self.sending_until = now + len(data) * self.char_time
+        threading.Timer(len(data) * self.char_time, self.reply, (data,)).start()
+
     def feed(self, data):
         if self.dead:
             return
+        if self.garble:
+            data = self.garble(data)
+            if b"\x7f" in data:
+                self._io_fault(15)
         with self.lock:
             for b in data:
                 c = bytes([b])
@@ -73,7 +98,10 @@ class FakePlotter:
             st = 1 + 2 * self.dirty + 4 * self.loaded + 8 * (not self.buffer)
             st += 32 * self.no_paper + 64 * self.cover_open
             self.loaded = False
-            self.reply(b"%d\r" % st)
+            self.answer(b"%d\r" % st)
+        elif what == b"E":
+            number, self.io_error = self.io_error, 0
+            self.answer(b"%d\r" % number)
 
     # --- executing
     def _execute(self):
@@ -93,6 +121,9 @@ class FakePlotter:
     def _do(self, cmd):
         self.executed.append(cmd)
         name = cmd[:2]
+        if "\x7f" in cmd:
+            self.hpgl_error = 1
+            return
         if name == "PG" and self.early_reply:
             threading.Timer(self.times["PG"], self._change_page).start()
             return
@@ -102,11 +133,14 @@ class FakePlotter:
             if self.lose_replies > 0:
                 self.lose_replies -= 1
             else:
-                self.reply(b"1,2,0\r")
+                self.answer(b"1,2,0\r")
         elif name == "OH":
-            self.reply(b"0,0,10870,7600\r")
+            self.answer(b"0,0,10870,7600\r")
         elif name == "OI":
-            self.reply(b"7550A\r")
+            self.answer(b"7550A\r")
+        elif name == "OE":
+            number, self.hpgl_error = self.hpgl_error, 0
+            self.answer(b"%d\r" % number)
         elif name == "PG":
             self._change_page()
         elif name not in ("IN", ""):
@@ -191,6 +225,7 @@ class FakeESP:
                 time.sleep(0.001)
                 continue
             c, _ = srv.accept()
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
                 self._serve(c)
             except OSError:

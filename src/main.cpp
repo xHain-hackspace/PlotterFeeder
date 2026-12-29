@@ -41,6 +41,7 @@
 #define WIFI_MAX_CONNECTIONS    1
 #define HOSTNAME                "harryplotter"
 #define LISTEN_PORT             1337
+#define CLIENT_SILENT_MS        5000 //a client that sent nothing for this long makes room for a new one
 // OTA updates: set OTA_PASSWORD in wifi_password.h to require a password (recommended)
 #define OTA_PORT                3232
 
@@ -72,6 +73,7 @@ void wifi_connect() {
   Serial.print(WIFI_SSID);
 
   WiFi.setHostname(HOSTNAME);
+  WiFi.setSleep(false); //power saving delays every answer to the client
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   while (WiFi.status() != WL_CONNECTED) {
       delay(500);
@@ -200,6 +202,16 @@ void test_buttons_and_led(){
     else digitalWrite(LED5_PIN,LOW);
 }
 
+void forward_plotter_replies();
+
+//wait until the plotter is ready to receive a new block; its replies are still passed on meanwhile
+void wait_until_plotter_ready(){
+  while(digitalRead(CLEAR_TO_SEND_IN_PIN)) {
+    forward_plotter_replies();
+    delay(50);
+  }
+}
+
 void send_buffered(const char input_chars[]){
   String input = input_chars;
   const uint max_blocksize = 70;
@@ -215,7 +227,7 @@ void send_buffered(const char input_chars[]){
   for (int current_block=0; current_block < full_blocks; current_block++){
     fragment = input.substring(current_block*max_blocksize, current_block*max_blocksize+max_blocksize);
     PlotterSerial.flush();//wait for all bytes to be sent from previous block in esp's internal buffer
-    while(digitalRead(CLEAR_TO_SEND_IN_PIN)) {delay(50);}//check if plotter is ready to receive new block
+    wait_until_plotter_ready();
     PlotterSerial.write(fragment.c_str());//send block    
   }
 
@@ -223,7 +235,7 @@ void send_buffered(const char input_chars[]){
   if(full_blocks*max_blocksize < inlen){
     fragment = input.substring(full_blocks*max_blocksize, inlen);//copy last partial block
     PlotterSerial.flush();//wait for all bytes to be sent from previous block in esp's internal buffer
-    while(digitalRead(CLEAR_TO_SEND_IN_PIN)) {delay(50);}//check if plotter is ready to receive new block
+    wait_until_plotter_ready();
     PlotterSerial.write(fragment.c_str());//send block   
   }
 }
@@ -367,6 +379,7 @@ void setup() {
     Serial.print("Starting TCP server on port ");
     Serial.println(LISTEN_PORT);
     wifiServer.begin();
+    wifiServer.setNoDelay(true); //after begin(), which resets it. "OK" and replies are tiny, send them at once
     ota_setup();
   }
 }
@@ -379,6 +392,7 @@ char reply_line[REPLY_LINE_MAX];
 size_t reply_line_len = 0;
 
 void forward_plotter_replies(){
+  if (!client) return; //plotting from flash: nobody to pass them on to
   while (PlotterSerial.available()){
     char c = PlotterSerial.read();
     reply_line[reply_line_len++] = c;
@@ -405,7 +419,13 @@ void loop() {
       leds_on();//indicate active connection
       while (PlotterSerial.available()) PlotterSerial.read(); //drop stale plotter replies from before
       reply_line_len = 0;
+      unsigned long last_data = millis();
       while (client.connected()) {//while someone is connected
+        //a laptop that left the WiFi never closes its connection. When it comes back, let it in
+        if (millis()-last_data > CLIENT_SILENT_MS && !client.available() && wifiServer.hasClient()) {
+          Serial.println("New client, dropping the silent one");
+          break;
+        }
         delay(10); //wait for some data to arrive
         forward_plotter_replies();
         received_data_count = 0;        
@@ -418,10 +438,9 @@ void loop() {
           //add extra null terminator for safety
           wifi_input_buffer[received_data_count] = 0;
           //send data to plotter
-          Serial.println("Received data over WiFi:");
-          Serial.println(wifi_input_buffer);
-          //Send data to plotter
+          //(not echoed to Serial: at 9600 baud that takes as long as sending it to the plotter)
           send_buffered(wifi_input_buffer);
+          last_data = millis();
           //send acknowledgement to that data was sent to plotter
           if (client.connected()) client.write("OK");
         }      

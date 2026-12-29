@@ -13,7 +13,8 @@ breaks, it connects again and the same game goes on (see plotter_link.py).
 
 Controls: stick or d-pad / w a s d = move, button 4 / f or space = strike (and
 start the next game with --no-eject), button 3 / v held = overview (the pen moves
-out of the way), q or Ctrl-C = quit. Walking into a monster with the sword starts
+out of the way), q or Ctrl-C = quit. If something seems to hang: unplug the gamepad and
+plug it in again (keyboard: r). That checks the plotter and sets it up again. Walking into a monster with the sword starts
 the fight: press the button while the pen is on the monster.
 
 usage:
@@ -153,9 +154,98 @@ def pygame_pad_available(index):
     return False
 
 
-def open_pad_input(index):
-    """Gamepad as a function returning a direction ('w', 'wd', ... 'x'), or 'f' when a
-    button gets pressed.
+class PygamePad:
+    """A gamepad over pygame that can be unplugged and plugged in again."""
+
+    def __init__(self, index):
+        self.pygame, self.pad = open_gamepad(index)
+        self.pygame.event.get()  # forget that the pads present at the start were "added"
+        self.added = None  # device index of a pad that was plugged in after ours was lost
+
+    def refresh(self):
+        """Take in the current state. True while the pad is connected."""
+        pygame = self.pygame
+        for e in pygame.event.get():
+            if e.type == pygame.JOYDEVICEREMOVED and self.pad and e.instance_id == self.pad.get_instance_id():
+                self.pad = None  # pygame's object stays dead, also when the pad comes back
+            elif e.type == pygame.JOYDEVICEADDED and self.pad is None:
+                self.added = e.device_index
+        if self.pad is None and self.added is not None:
+            try:
+                self.pad = pygame.joystick.Joystick(self.added)
+                self.added = None
+            except pygame.error:
+                pass  # not ready yet, try again next time
+        return self.pad is not None
+
+    def key(self):
+        return gamepad_key(self.pygame, self.pad)
+
+    def _button(self, number):  # pygame counts from 0
+        return self.pad.get_numbuttons() > number and bool(self.pad.get_button(number))
+
+    def fire(self):
+        return self._button(FIRE_BUTTON)
+
+    def view(self):
+        return self._button(VIEW_BUTTON)
+
+
+class ReplugHidPad:
+    """A pad known to hid_gamepad.py that can be unplugged and plugged in again."""
+    search_every = 1.0
+
+    def __init__(self, pad):
+        self.pad = pad
+        self.next_search = 0.0
+
+    def refresh(self):
+        if self.pad:
+            try:
+                self.pad.read()
+            except (OSError, ValueError):  # unplugged
+                self.pad.close()
+                self.pad = None
+        elif time.time() >= self.next_search:
+            self.next_search = time.time() + self.search_every
+            self.pad = open_hid_pad(quiet=True)
+        return self.pad is not None
+
+    def key(self):
+        return hid_gamepad.report_key(self.pad.report, self.pad.layout)
+
+    def fire(self):
+        return hid_gamepad.report_fire(self.pad.report, self.pad.layout)
+
+    def view(self):
+        return hid_gamepad.report_view(self.pad.report, self.pad.layout)
+
+
+class PadInput:
+    """The gamepad for the game. get_key() returns a direction ('w', 'wd', ... 'x'), or 'f' when
+    the fire button gets pressed. Without a pad it returns 'x' until one is plugged in again;
+    then on_replug() is called. watch() only looks after that, for use while the plotter is busy."""
+
+    def __init__(self, pad, on_replug=lambda: None):
+        self.pad, self.on_replug = pad, on_replug
+        self.connected = True
+        self._key = with_fire(pad.key, pad.fire, pad.view)
+
+    def watch(self):
+        was, self.connected = self.connected, self.pad.refresh()
+        if was and not self.connected:
+            print("\nThe gamepad is gone. Plug it in again, the game goes on then.", flush=True)
+        elif self.connected and not was:
+            print("\nThe gamepad is back. Checking the plotter, too.", flush=True)
+            self.on_replug()
+        return self.connected
+
+    def get_key(self):
+        return self._key() if self.watch() else "x"
+
+
+def open_pad_input(index, on_replug=lambda: None):
+    """The gamepad as (get_key, watch), see PadInput.
 
     macOS: SDL (pygame) does not list some simple pads at all, so the pads known to
     hid_gamepad.py are read over HID first. Linux: the kernel's joystick driver handles
@@ -163,21 +253,14 @@ def open_pad_input(index):
     hid_first = sys.platform == "darwin"
     pad = open_hid_pad() if hid_first else None
     if pad is None and (hid_first or pygame_pad_available(index)):
-        pygame, pg_pad = open_gamepad(index)
-        # button 4 strikes, button 3 shows the overview (pygame counts from 0)
-        n = pg_pad.get_numbuttons()
-
-        def fire():
-            pygame.event.pump()  # the button as it is now, not as it was before the plotter was busy
-            return n > FIRE_BUTTON and pg_pad.get_button(FIRE_BUTTON)
-
-        return with_fire(lambda: gamepad_key(pygame, pg_pad), fire,
-                         lambda: n > VIEW_BUTTON and pg_pad.get_button(VIEW_BUTTON))
-    if pad is None:
-        pad = open_hid_pad()
-    if pad is None:
-        sys.exit("No gamepad found. Is it plugged in? Try --list, or play with --keyboard.")
-    return with_fire(pad.key, pad.fire, pad.view)
+        pad = PygamePad(index)
+    else:
+        pad = pad or open_hid_pad()
+        if pad is None:
+            sys.exit("No gamepad found. Is it plugged in? Try --list, or play with --keyboard.")
+        pad = ReplugHidPad(pad)
+    pad_input = PadInput(pad, on_replug)
+    return pad_input.get_key, pad_input.watch
 
 
 def list_hid_pad(vendor, product, name):
@@ -237,6 +320,7 @@ class Keyboard:
         self.saved = termios.tcgetattr(self.fd)
         tty.setcbreak(self.fd)
         self.key, self.until = "x", 0.0
+        self.on_resync = lambda: None  # called when r is pressed
 
     def restore(self):
         self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.saved)
@@ -256,6 +340,8 @@ class Keyboard:
                 self.key, self.until = ch, time.time() + KEY_HOLD
             elif ch == "q":
                 return "q"
+            elif ch == "r":
+                self.on_resync()
             elif ch in "f ":
                 self.key = "x"
                 return "f"
@@ -286,6 +372,12 @@ class FilePen:
         self.f.flush()
 
     def sync(self):
+        pass
+
+    def request_resync(self):
+        pass
+
+    def attend(self):
         pass
 
     def finish(self, eject, wait=True):
@@ -328,6 +420,15 @@ class PlotterPen:
         print(f"{'' if self.mid_line else '  plotter'} done ({time.time() - t:.1f}s)")
         self.mid_line = False
 
+    def request_resync(self):
+        self.link.request_resync()
+
+    def attend(self):
+        """Do a requested resync, if there is one: clear the plotter's input and its errors,
+        take the pen, go back to where it was and repeat what was not drawn yet."""
+        if self.link.attend():
+            self._say("Plotter checked, it goes on.")
+
     def finish(self, eject, wait=True):
         """End of a game: put the pen away, wait until everything is drawn, eject the page.
         With `wait`, return when the next page is ready to be drawn on."""
@@ -352,13 +453,28 @@ class PlotterPen:
 def play(args):
     """Game after game until the player quits."""
     # input first, so a missing gamepad shows up before anything is plotted
+    pens = []  # the open pen, once there is one
+
+    def resync():
+        for pen in pens:
+            pen.request_resync()
+
     if args.keyboard:
         kb = Keyboard()
-        get_key, flush = kb.key_now, kb.flush
+        kb.on_resync = resync
+        read_key, flush, idle = kb.key_now, kb.flush, kb.quit_on_q
     else:
-        get_key, flush, kb = open_pad_input(args.pad), (lambda: None), None
+        read_key, idle = open_pad_input(args.pad, resync)
+        flush, kb = (lambda: None), None
 
     def session(pen):
+        pens.append(pen)
+
+        def get_key():
+            key = read_key()
+            pen.attend()
+            return key
+
         print("w/a/s/d = move, f or space = strike, hold v = overview, q = quit." if kb else
               "Stick or D-pad = move, button 4 = strike, hold button 3 = overview, Ctrl-C = quit.")
         seed = args.seed
@@ -388,7 +504,7 @@ def play(args):
                 print("\nThe next game starts on the new page.")
 
     try:
-        run_with_pen(args, session, idle=kb.quit_on_q if kb else None, on_resume=flush)
+        run_with_pen(args, session, idle=idle, on_resume=flush)
     finally:
         if kb:
             kb.restore()
