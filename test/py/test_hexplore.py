@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 import hexplore  # noqa: E402
 from hexplore import DOWN, LEFT, RIGHT, UP, Config, Game, Layout  # noqa: E402
 from plotter_link import PlotterLink, PlotterTimeout  # noqa: E402
-from hid_gamepad import KNOWN_PADS, report_fire, report_key  # noqa: E402
+from hid_gamepad import KNOWN_PADS, report_fire, report_key, report_view  # noqa: E402
 
 
 class RecordingPen:
@@ -36,7 +36,7 @@ class RecordingPen:
 
 
 A4 = dict(xmin=0, ymin=0, xmax=10870, ymax=7600)  # OH; of the xHain 7550A
-STOP = (hexplore.BLOCKED, hexplore.HURT, hexplore.LOST, hexplore.WON)
+STOP = (hexplore.BLOCKED, hexplore.HURT, hexplore.LOST, hexplore.WON, hexplore.FIGHT)
 
 
 def new_game(seed=1, **kw):
@@ -71,7 +71,7 @@ def walk_to(g, target, expect_ok=True, fight=True, aim=None):
             if r in STOP:
                 break
         g.step(None)
-        if r in (hexplore.BLOCKED, hexplore.HURT, hexplore.LOST):
+        if r in (hexplore.BLOCKED, hexplore.HURT, hexplore.LOST, hexplore.FIGHT):
             if expect_ok:
                 raise AssertionError(f"{r} on the way to {cell}: {g.messages[-1:]}")
             return r
@@ -200,7 +200,8 @@ class MazeGeneration(unittest.TestCase):
             play_through(g)
             for cell in g.maze.cells - g.revealed:
                 g._reveal(cell)
-            for x, y in re.findall(r"(-?\d+),(-?\d+)", pen.all().split("LB")[0]):
+            drawing = re.sub(r"SI[^;]*;|LB[^\x03]*\x03", "", pen.all())  # text sizes are not coordinates
+            for x, y in re.findall(r"(-?\d+),(-?\d+)", drawing):
                 self.assertTrue(100 <= int(x) <= 10770 and 100 <= int(y) <= 7500, (x, y))
 
 
@@ -283,6 +284,8 @@ class GameRules(unittest.TestCase):
         if sword:
             walk_to(g, cell_of(g, hexplore.SWORD))
         walk_to(g, before_gate(g))
+        if not sword and hexplore.SWORD in g.inventory:  # picked up on the way in this maze
+            g.inventory.remove(hexplore.SWORD)
         return g, pen
 
     def push(self, g, n):
@@ -346,6 +349,34 @@ class GameRules(unittest.TestCase):
         self.assertEqual(g.step(UP), hexplore.LOST)
         self.assertEqual(g.hearts, 0)
 
+    def test_walking_into_the_monster_with_the_sword_starts_the_fight(self):
+        g, _ = self.at_the_gate(sword=True)
+        results = self.push(g, 30)
+        self.assertEqual(results.count(hexplore.FIGHT), 1)  # once per push
+        self.assertNotIn(hexplore.HURT, results)
+        self.assertEqual(g.hearts, 3)
+        self.assertEqual(g.target, g.maze.gate)
+        self.assertEqual(g.strike(*g.cell_center(g.maze.gate)), hexplore.HIT)
+        g.step(None)
+        self.assertNotIn(hexplore.FIGHT, self.push(g, 5))  # the way is free
+
+    def test_a_miss_leaves_a_small_cross_where_the_strike_went(self):
+        g, pen = self.at_the_gate(sword=True)
+        self.assertTrue(g.can_fight())
+        mx, my = g.cell_center(g.maze.gate)
+        x, y = hexplore.iround(mx + g.cfg.tile_size), hexplore.iround(my + 100)
+        n, syncs = len(pen.cmds), pen.syncs
+        self.assertEqual(g.strike(x, y), hexplore.MISS)
+        mark = "".join(pen.cmds[n:])
+        self.assertEqual(mark.count("PD"), 2)
+        import re
+        for px, py in re.findall(r"(-?\d+),(-?\d+)", mark):
+            self.assertLess(math.dist((int(px), int(py)), (x, y)), 60)
+        self.assertEqual(pen.syncs, syncs + 1)
+        n = len(pen.cmds)
+        self.assertEqual(g.strike(mx, my), hexplore.HIT)
+        self.assertGreater(len(pen.cmds), n)
+
     def test_fight_needs_sword_and_single_miss_costs_nothing(self):
         g, _ = new_game(4)
         self.assertFalse(g.can_fight())  # no monster near
@@ -393,7 +424,44 @@ class GameRules(unittest.TestCase):
         play_through(g)
         self.assertNotIn("\x1b", pen.all())
         for cmd in pen.all().split(";"):
-            self.assertIn(cmd[:2], ("", "SP", "PU", "PD", "LB"), cmd)
+            self.assertIn(cmd[:2], ("", "SP", "PU", "PD", "LB", "SI"), cmd)
+
+    def test_hints_are_plotted_once_when_they_first_apply(self):
+        g, pen = new_game(4)
+        self.assertNotIn("LB", pen.all())
+        door = next(e for e, k in g.maze.doors.items() if k == hexplore.KEY_O)
+        far = max(door, key=lambda c: g.maze.dist[c])
+        walk_to(g, far, expect_ok=False)  # bump into the locked door
+        self.assertEqual(pen.all().count("LBLocked door - find key\x03"), 1)
+        walk_to(g, far, expect_ok=False)
+        self.assertEqual(pen.all().count("LBLocked door"), 1)
+        walk_to(g, cell_of(g, hexplore.KEY_O), fight=False)
+        walk_to(g, cell_of(g, hexplore.SWORD), fight=False)
+        walk_to(g, before_gate(g))
+        self.assertNotIn("LBFight", pen.all())
+        self.push(g, 30)  # walking into the monster with the sword
+        self.assertEqual(pen.all().count("LBFight - aim and press 4 to hit\x03"), 1)
+        self.assertTrue(g.can_fight())
+        self.assertEqual(pen.all().count("LBFight"), 1)
+        # every hint sets its size and resets it, and they do not overlap
+        import re
+        ys = [int(y) for y in re.findall(r"SI0\.14,0\.2;PU\d+,(\d+);LB[^\x03]+\x03;SI;", pen.all())]
+        self.assertEqual(len(ys), len(g.hints_shown))
+        self.assertEqual(len(set(ys)), len(ys))
+
+    def test_monster_hint_only_without_the_sword(self):
+        for seed in range(30):
+            g, pen = new_game(seed)
+            play_through(g)
+            had_sword_at_first_sight = "LBMonster" not in pen.all()
+            self.assertEqual("monster" in g.hints_shown, not had_sword_at_first_sight)
+            self.assertLessEqual(pen.all().count("LBMonster - find sword to fight\x03"), 1)
+            self.assertNotIn("LBLocked", pen.all())  # the bot never runs into a locked door
+
+    def test_no_hints_when_switched_off(self):
+        g, pen = new_game(4, hints=False)
+        play_through(g)
+        self.assertEqual(pen.all().count("LB"), 1)  # only the result
 
     def test_write_demo(self):
         """Full playthrough and the whole maze, for a look with hpgl_preview.py."""
@@ -406,6 +474,51 @@ class GameRules(unittest.TestCase):
         g._show_monsters(g.maze.monsters)
         with open("/tmp/hexplore_full.hpgl", "w") as f:
             f.write(pen.all())
+
+
+class Manual(unittest.TestCase):
+    def sheet(self):
+        import manual
+        pen = RecordingPen()
+        manual.plot_manual(pen, (0, 0, 10870, 7600))
+        return manual, pen.all()
+
+    def test_all_rules_and_symbols_are_on_the_page(self):
+        import re
+        manual, hpgl = self.sheet()
+        text = " ".join(re.findall(r"LB([^\x03]*)\x03", hpgl))
+        for rule in manual.RULES:
+            for word in rule.split():
+                self.assertIn(word, text)
+        self.assertIn(manual.TITLE, text)
+        self.assertEqual(len(manual.RULES), 6)  # the essentials only
+        self.assertEqual(hpgl.count("LB"), 7)  # title and one line per rule
+        self.assertGreater(hpgl.count("PD"), 30)  # the symbols
+        for x, y in re.findall(r"(?:PU|PD|,)(-?\d+),(-?\d+)", re.sub(r"LB[^\x03]*\x03", "", hpgl)):
+            self.assertTrue(200 <= int(x) <= 10670 and 200 <= int(y) <= 7400, (x, y))
+
+    def test_text_fits_its_column_and_has_no_semicolon(self):
+        import re
+        _, hpgl = self.sheet()
+        pitch = 0
+        x = 0
+        for cmd in re.split(r";(?![^\x03]*\x03)", hpgl):
+            if cmd.startswith("SI") and len(cmd) > 2:
+                pitch = float(cmd[2:].split(",")[0]) * 1.5 * 400
+            elif cmd.startswith("PU") and "," in cmd:
+                x = int(cmd[2:].split(",")[0])
+            elif cmd.startswith("LB"):
+                line = cmd[2:].rstrip("\x03")
+                self.assertNotIn(";", line)
+                self.assertLessEqual(x + len(line) * pitch, 10870 - 250, line)
+
+    def test_only_plot_instructions_and_default_size_restored(self):
+        import re
+        _, hpgl = self.sheet()
+        self.assertNotIn("\x1b", hpgl)
+        for cmd in re.sub(r"LB[^\x03]*\x03", "LB", hpgl).split(";"):
+            self.assertIn(cmd[:2], ("", "SP", "PU", "PD", "LB", "SI"), cmd)
+        self.assertTrue(hpgl.endswith("SI;PU;"))
 
 
 class HidPadReports(unittest.TestCase):
@@ -429,11 +542,35 @@ class HidPadReports(unittest.TestCase):
         for report in ([0, 0, 0, 0, 64, 0], [0, 0, 0, 0, 128, 0], [0, 0, 0, 0, 16, 0], [0, 0, 0, 0, 0, 64], []):
             self.assertEqual(report_key(report, self.L), "x", report)
 
-    def test_face_buttons_fire(self):
-        for report in ([0, 0, 0, 0, 64, 0], [0, 0, 0, 0, 128, 0], [0, 0, 0, 0, 16, 0], [0, 0, 0, 0, 32, 0]):
-            self.assertTrue(report_fire(report, self.L), report)
-        for report in ([0, 0, 0, 0, 5, 0], [0, 128, 0, 0, 0, 64], [0, 0, 0, 0, 0, 0], []):
+    def test_only_button_4_fires(self):
+        self.assertTrue(report_fire([0, 0, 0, 0, 128, 0], self.L))
+        self.assertTrue(report_fire([0, 0, 0, 0, 128 + 5, 0], self.L))  # with the d-pad held
+        for report in ([0, 0, 0, 0, 16, 0], [0, 0, 0, 0, 32, 0], [0, 0, 0, 0, 64, 0], [0, 0, 0, 0, 5, 0],
+                       [0, 128, 0, 0, 0, 64], [0, 0, 0, 0, 0, 0], []):
             self.assertFalse(report_fire(report, self.L), report)
+
+
+class Overview(unittest.TestCase):
+    def test_only_button_3_shows_the_overview(self):
+        layout = KNOWN_PADS[(0x07B5, 0x0312)]
+        self.assertTrue(report_view([0, 0, 0, 0, 64, 0], layout))
+        for report in ([0, 0, 0, 0, 16, 0], [0, 0, 0, 0, 32, 0], [0, 0, 0, 0, 128, 0], [0, 0, 0, 0, 0, 1],
+                       [0, 128, 0, 0, 0, 64], [0, 0, 0, 0, 0, 0], []):
+            self.assertFalse(report_view(report, layout), report)
+
+    def test_pen_leaves_while_held_and_comes_back(self):
+        import explorer_client as ec
+        ec.TICK = 0
+        pen = RecordingPen()
+        cfg = Config(seed=4, **A4)
+        keys = iter(["x", "v", "v", "v", "x", "q"])
+        ec.play_one(cfg, pen, lambda: next(keys, "q"), lambda: None)
+        moves = [c for c in pen.cmds if c.startswith("PU") and "PD" not in c and c != "PU;"]
+        game = Game(cfg, RecordingPen())
+        home = "PU%d,%d;" % tuple(hexplore.iround(v) for v in game.cell_center((0, 0)))
+        away = "PU%d,%d;" % tuple(hexplore.iround(v) for v in game.overview_point())
+        self.assertEqual(moves[-2:], [away, home])  # out once, not once per tick, then back
+        self.assertEqual(pen.cmds.count(away), 1)
 
 
 class FakeFeeder:

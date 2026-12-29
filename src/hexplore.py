@@ -14,13 +14,15 @@ In the maze, in the order the player needs them:
 
 Items, the chest and monsters are drawn as soon as the player stands in a
 neighboring hexagon, walls or not. Walking into a monster
-costs a heart. With the sword, standing next to a monster, the fire button
-starts the fight: the pen jumps to random spots around the monster (like the
-arrow in the dart game) and the player has to press again while it is on the
-monster. Every fifth miss costs a heart.
+costs a heart, as long as the player has no sword. With the sword, walking
+into the monster starts the fight (the fire button next to it does too): the
+pen jumps to random spots around the monster (like the arrow in the dart game)
+and the player has to press the button while it is on the monster. Each miss
+leaves a small cross where the strike went; every fifth miss costs a heart.
 
-The strip at the bottom of the page holds the inventory (left), the hearts
-and the final message.
+The strip at the bottom of the page holds the inventory (left), the hearts,
+up to three hint texts (locked door, monster, fight; each plotted the first
+time it applies) and the final message.
 
 Coordinates are plotter units with y pointing up (HPGL convention). Hexagons
 are pointy-top in axial coordinates (q, r); neighbor direction i lies at angle
@@ -43,11 +45,20 @@ DIR_VEC = {UP: (0, 1), DOWN: (0, -1), LEFT: (-1, 0), RIGHT: (1, 0),
 
 # step() results
 IDLE, MOVED, BLOCKED, NEW_TILE, HURT, WON, LOST = "idle", "moved", "blocked", "new_tile", "hurt", "won", "lost"
+FIGHT = "fight"  # the player walked into a monster with the sword: the client runs the fight
 # strike() results
 HIT, MISS = "hit", "miss"
 
 KEY_O, KEY_T, SWORD = "key_o", "key_t", "sword"
 ITEM_NAMES = {KEY_O: "key O", KEY_T: "key T (triangle)", SWORD: "sword"}
+
+# Hints plotted next to the hearts, each at most once per game, in this order from the top.
+HINTS = {
+    "door": "Locked door - find key",
+    "monster": "Monster - find sword to fight",
+    "fight": "Fight - aim and press 4 to hit",
+}
+HINT_SIZE = (0.14, 0.2)  # character width, height in cm
 
 HEX_DIRS = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)]
 
@@ -124,6 +135,7 @@ class Config:
     fight_spread: float = 1.1  # while fighting the pen jumps this many hex radii around the monster
     hit_radius: float = 0.45  # a strike hits within this many hex radii of the monster's center
     branching: float = 0.3  # 0 = long winding corridors, 1 = many short dead ends
+    hints: bool = True  # plot the three hint texts when they first apply
 
 
 # --- maze generation
@@ -305,6 +317,7 @@ class Game:
         self.monsters_alive = set(self.maze.monsters)
         self.monsters_drawn = set()
         self.things_drawn = set()  # cells whose item or chest is on the paper
+        self.hints_shown = set()
         self.target = None  # the monster being fought
         self.misses = 0  # missed strikes since the last heart lost this way
         self.fight_rng = random.Random()  # not part of the world: every fight is different
@@ -370,7 +383,7 @@ class Game:
 
     def step(self, direction):
         """One movement tick. `direction` is a name (UP, DOWN_LEFT ...) or a unit
-        vector. Returns IDLE, MOVED, BLOCKED, NEW_TILE, HURT, WON or LOST."""
+        vector. Returns IDLE, MOVED, BLOCKED, NEW_TILE, HURT, FIGHT, WON or LOST."""
         if self.over:
             return self.over
         v = DIR_VEC.get(direction) if isinstance(direction, str) else direction
@@ -387,6 +400,9 @@ class Game:
                 if key not in self.inventory:
                     if self._bumped != what:
                         self.say(f"A locked door. You need the {ITEM_NAMES[key]}.")
+                        if self._hint("door"):
+                            self._move_pen()
+                            self.pen.sync()
                     self._bumped = what
                     return BLOCKED
                 self._open_door(what)
@@ -400,9 +416,13 @@ class Game:
                     self._bumped = "monster"
                     return BLOCKED
                 if self._bumped == "monster":
-                    return BLOCKED  # one heart per push, not per tick
+                    return BLOCKED  # one heart or one fight per push, not per tick
                 self._bumped = "monster"
-                return self._lose_heart()
+                if SWORD in self.inventory:
+                    self.target = obstacle[1]
+                    self._fight_hint()
+                    return FIGHT
+                return self._lose_heart("The monster bites! Find a sword to fight it.")
         if obstacle == "wall":
             # slide along slanted walls instead of sticking to them
             for turn in (45, -45):
@@ -448,7 +468,12 @@ class Game:
         if SWORD not in self.inventory:
             self.say("You need a sword to fight the monster.")
             return False
+        self._fight_hint()
         return True
+
+    def _fight_hint(self):
+        if self._hint("fight"):
+            self.pen.sync()  # the fight starts when the text is on the paper
 
     def fight_point(self):
         """Next pen position while fighting: a random spot around the monster,
@@ -462,6 +487,9 @@ class Game:
         every misses_per_heart-th miss costs a heart and returns HURT or LOST."""
         mx, my = self.cell_center(self.target)
         if math.dist((x, y), (mx, my)) > self.cfg.hit_radius * self.cfg.tile_size:
+            m = 0.045 * self.u  # a small cross where the strike went, like the arrows in the dart game
+            self._strokes([[(x - m, y - m), (x + m, y + m)], [(x - m, y + m), (x + m, y - m)]])
+            self.pen.sync()
             self.misses += 1
             if self.misses < self.cfg.misses_per_heart:
                 self.say(f"Missed! ({self.misses}/{self.cfg.misses_per_heart})")
@@ -476,6 +504,15 @@ class Game:
         self._move_pen()
         self.pen.sync()
         return HIT
+
+    def overview_point(self):
+        """Where the pen goes to get out of the way, so the whole page can be seen:
+        the corner the firmware's dart game uses to show its text."""
+        return (self.cfg.xmin + 100, self.cfg.ymax - 600)
+
+    def return_pen(self):
+        """Back to the player position, e.g. after the overview."""
+        self._move_pen()
 
     def end_fight(self):
         """Back to the player position after a fight without a hit."""
@@ -545,6 +582,8 @@ class Game:
         for c in new:
             self.monsters_drawn.add(c)
             self._strokes(monster(*self.cell_center(c), 0.3 * self.u))
+        if new and SWORD not in self.inventory:
+            self._hint("monster")
         return bool(new)
 
     def _reveal(self, cell):
@@ -597,17 +636,10 @@ class Game:
                 self._strokes(chest(x, y, 0.28 * self.u))
 
     def _door_strokes(self, cell, i):
-        """A door on edge i of a cell: the wall with the door's shape in the middle."""
+        """The door on edge i of a cell."""
         a, b = self.layout.corner(cell, i), self.layout.corner(cell, (i + 1) % 6)
-        mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
-        ux, uy = (b[0] - a[0]) / self.cfg.tile_size, (b[1] - a[1]) / self.cfg.tile_size
-        r = 0.16 * self.u
         shape = "o" if self.maze.doors[edge(cell, neighbor(cell, i))] == KEY_O else "t"
-        return [
-            [a, (mx - ux * r, my - uy * r)],
-            [(mx + ux * r, my + uy * r), b],
-            polygon(shape, mx, my, r),
-        ]
+        return door(a, b, shape)
 
     def _strokes(self, strokes, optimize=False):
         """Draw polylines; with optimize, in an order that keeps pen-up travel short."""
@@ -633,8 +665,19 @@ class Game:
         self.pen.send(f"PU{iround(x0)},{iround(y0)};PD{coords};PU;")
 
     def _text(self, text):
+        """The result, in the bottom line of the strip under the hints."""
         # LB ends at ETX (the HPGL default label terminator)
-        self.pen.send(f"PU{iround(self.text_x)},{iround(self.strip_y - 60)};LB{text}\x03;")
+        self.pen.send(f"PU{iround(self.text_x)},{iround(self.box[1] + 20)};LB{text}\x03;")
+
+    def _hint(self, name):
+        """Plot a hint text next to the hearts the first time it applies. True if plotted.
+        SI sets the character size for this text only; it is not stored in the plotter."""
+        if not self.cfg.hints or name in self.hints_shown:
+            return False
+        self.hints_shown.add(name)
+        y = self.box[3] - 120 - list(HINTS).index(name) * 160
+        self.pen.send(f"SI{HINT_SIZE[0]},{HINT_SIZE[1]};PU{iround(self.text_x)},{iround(y)};LB{HINTS[name]}\x03;SI;")
+        return True
 
     def _move_pen(self):
         x, y = self.player
@@ -648,6 +691,24 @@ def polygon(shape, x, y, r):
     n, rot = (10, 0) if shape == "o" else (3, math.pi / 2)
     pts = [(x + r * math.cos(rot + 2 * math.pi * i / n), y + r * math.sin(rot + 2 * math.pi * i / n)) for i in range(n)]
     return pts + [pts[0]]
+
+
+def door(a, b, shape):
+    """A door in the wall from a to b: two posts across the wall line with the
+    door's shape between them. The shape is the one on the handle of its key."""
+    size = math.dist(a, b)
+    mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+    ux, uy = (b[0] - a[0]) / size, (b[1] - a[1]) / size  # along the wall
+    nx, ny = -uy, ux  # across it
+    gap, post = 0.30 * size, 0.11 * size
+    p1, p2 = (mx - ux * gap, my - uy * gap), (mx + ux * gap, my + uy * gap)
+    return [
+        [a, p1],
+        [(p1[0] - nx * post, p1[1] - ny * post), (p1[0] + nx * post, p1[1] + ny * post)],
+        polygon(shape, mx, my, 0.14 * size),
+        [(p2[0] - nx * post, p2[1] - ny * post), (p2[0] + nx * post, p2[1] + ny * post)],
+        [p2, b],
+    ]
 
 
 def item_strokes(item, x, y, s):

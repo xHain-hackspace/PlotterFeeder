@@ -10,9 +10,10 @@ The game runs here on the laptop (game logic in hexplore.py). The plotter only
 gets HPGL over the PlotterFeeder's WiFi port 1337; after drawing, the client
 waits for the plotter (OA;) before the player can move on.
 
-Controls: d-pad or left stick / w a s d = move, any button / f or space =
-fight (next to a monster, with the sword: press again while the pen is on the
-monster) and start the next game, q or Ctrl-C = quit.
+Controls: stick or d-pad / w a s d = move, button 4 / f or space = strike and
+start the next game, button 3 / v held = overview (the pen moves out of the
+way), q or Ctrl-C = quit. Walking into a monster with
+the sword starts the fight: press the button while the pen is on the monster.
 
 usage:
   explorer_client.py                       # gamepad, game after game
@@ -22,6 +23,7 @@ usage:
   explorer_client.py --seed 42             # first game with this maze
   explorer_client.py --keyboard --dry-run /tmp/walk.hpgl   # no plotter, write HPGL to a file
   explorer_client.py --list                # show gamepad input, no network
+  explorer_client.py --manual              # plot the instruction sheet
 Works on macOS and Linux. Gamepad: pygame (or pygame-ce), or hidapi for the pads
 known to hid_gamepad.py. See the README for setup. Render a dry run with hpgl_preview.py.
 """
@@ -34,11 +36,13 @@ import time
 
 import hexplore
 import hid_gamepad
+import manual
 from plotter_link import PlotterLink, PlotterTimeout
 
 TICK = 0.06  # seconds per movement step while a direction is held
 DEADZONE = 0.5  # stick must be pushed this far to count
 KEY_HOLD = 0.3  # keyboard: a key press counts as held this long
+FIRE_BUTTON, VIEW_BUTTON = 3, 2  # pygame button numbers of button 4 (strike) and button 3 (overview)
 FIGHT_TICK = 0.7  # seconds the pen stays on each spot while fighting (dart game: 0.25)
 
 KEY_DIRS = {"w": hexplore.UP, "s": hexplore.DOWN, "a": hexplore.LEFT, "d": hexplore.RIGHT,
@@ -84,15 +88,17 @@ def gamepad_key(pygame, pad):
     return (("w" if hy > 0 else "s" if hy < 0 else "") + ("d" if hx > 0 else "a" if hx < 0 else "")) or "x"
 
 
-def with_fire(direction, fire):
-    """Combine a direction function and a button function into one key function:
-    'f' once per button press, else the direction."""
+def with_fire(direction, fire, view=lambda: False):
+    """Combine direction, fire button and overview button into one key function:
+    'f' once per fire press, 'v' while the overview button is held, else the direction."""
     held = [False]
 
     def get_key():
         now = fire()
         pressed, held[0] = now and not held[0], now
-        return "f" if pressed else direction()
+        if pressed:
+            return "f"
+        return "v" if view() else direction()
 
     return get_key
 
@@ -142,13 +148,16 @@ def open_pad_input(index):
     pad = open_hid_pad() if hid_first else None
     if pad is None and (hid_first or pygame_pad_available(index)):
         pygame, pg_pad = open_gamepad(index)
+        # button 4 strikes, button 3 shows the overview (pygame counts from 0)
+        n = pg_pad.get_numbuttons()
         return with_fire(lambda: gamepad_key(pygame, pg_pad),
-                         lambda: any(pg_pad.get_button(i) for i in range(pg_pad.get_numbuttons())))
+                         lambda: n > FIRE_BUTTON and pg_pad.get_button(FIRE_BUTTON),
+                         lambda: n > VIEW_BUTTON and pg_pad.get_button(VIEW_BUTTON))
     if pad is None:
         pad = open_hid_pad()
     if pad is None:
         sys.exit("No gamepad found. Is it plugged in? Try --list, or play with --keyboard.")
-    return with_fire(pad.key, pad.fire)
+    return with_fire(pad.key, pad.fire, pad.view)
 
 
 def list_hid_pad(vendor, product, name):
@@ -220,7 +229,7 @@ class Keyboard:
     def key_now(self):
         while select.select([sys.stdin], [], [], 0)[0]:
             ch = sys.stdin.read(1).lower()
-            if ch in "wasd":
+            if ch in "wasdv":  # v = overview, held like a direction
                 self.key, self.until = ch, time.time() + KEY_HOLD
             elif ch == "q":
                 return "q"
@@ -311,8 +320,8 @@ def play(args):
         pen = FilePen(args.dry_run) if args.dry_run else PlotterPen(args.host, args.port)
         if args.dry_run:
             print(f"Dry run, writing HPGL to {args.dry_run}")
-        print("w/a/s/d = move, f or space = fight, q = quit." if kb else
-              "D-pad or left stick = move, button = fight, Ctrl-C = quit.")
+        print("w/a/s/d = move, f or space = strike, hold v = overview, q = quit." if kb else
+              "Stick or D-pad = move, button 4 = strike, hold button 3 = overview, Ctrl-C = quit.")
         seed = args.seed
         games = 0
         while True:
@@ -327,8 +336,8 @@ def play(args):
             pen.finish(eject=bool(over) and not args.no_eject)
             if not over or args.once:
                 break
-            print("\nPut in a new page if needed. Press the button for the next game"
-                  + (" (f or space), q to quit." if kb else ", Ctrl-C to quit."))
+            print("\nPut in a new page if needed. Press " + ("f" if kb else "button 4") + " for the next game"
+                  + (" or space, q to quit." if kb else ", Ctrl-C to quit."))
             flush()
             if not wait_for_start(get_key):
                 break
@@ -340,6 +349,20 @@ def play(args):
             kb.restore()
         if pen:
             pen.close()
+
+
+def plot_manual(args):
+    """--manual: plot the instruction sheet instead of playing."""
+    pen = FilePen(args.dry_run) if args.dry_run else PlotterPen(args.host, args.port)
+    try:
+        area = pen.area() or (0, 0, 10870, 7600)
+        print("Plotting the instructions ...")
+        manual.plot_manual(pen, area)
+        pen.finish(eject=not args.no_eject)
+    except KeyboardInterrupt:
+        pen.finish(eject=False)
+    finally:
+        pen.close()
 
 
 def wait_for_start(get_key):
@@ -367,10 +390,22 @@ def play_one(cfg, pen, get_key, flush):
         flush()
         print("Ready. Find the keys, the sword and the treasure chest.")
         next_tick = time.time()
+        viewing = False
         while not game.over:
             key = get_key()
             if key == "q":
                 break
+            if (key == "v") != viewing:  # overview button pressed or let go
+                viewing = not viewing
+                if viewing:
+                    x, y = game.overview_point()
+                    pen.send(f"PU{hexplore.iround(x)},{hexplore.iround(y)};")
+                else:
+                    game.return_pen()
+                    next_tick = time.time()
+            if viewing:
+                time.sleep(0.02)
+                continue
             if key == "f":
                 if game.can_fight():
                     fight(game, pen, get_key)
@@ -380,7 +415,10 @@ def play_one(cfg, pen, get_key, flush):
                 continue
             r = game.step(KEY_DIRS.get(key))
             tell()
-            if r in (hexplore.NEW_TILE, hexplore.HURT):
+            if r == hexplore.FIGHT:  # walked into a monster with the sword
+                fight(game, pen, get_key)
+                tell()
+            if r in (hexplore.NEW_TILE, hexplore.HURT, hexplore.FIGHT):
                 flush()
                 next_tick = time.time()
             next_tick += TICK
@@ -393,6 +431,7 @@ def play_one(cfg, pen, get_key, flush):
 def fight(game, pen, get_key):
     """The pen jumps around the monster; the button strikes where the pen is."""
     print("> Fight! Hit the button while the pen is on the monster. Move to step back.")
+    released = False  # the direction that started the fight is still held: ignore it until let go
     while True:
         x, y = game.fight_point()
         pen.send(f"PU{hexplore.iround(x)},{hexplore.iround(y)};")
@@ -407,7 +446,11 @@ def fight(game, pen, get_key):
                 if r in (hexplore.HIT, hexplore.LOST):
                     return
                 break  # next spot right away
-            if key != "x":
+            if key == "x":
+                released = True
+            elif key == "v":
+                pass  # no overview in the middle of a fight
+            elif released or key == "q":
                 game.end_fight()
                 print("> You step back.")
                 return
@@ -426,10 +469,14 @@ def main():
     ap.add_argument("--once", action="store_true", help="stop after one game instead of starting the next")
     ap.add_argument("--dry-run", metavar="FILE", help="no plotter: write the HPGL to FILE")
     ap.add_argument("--no-eject", action="store_true", help="keep the page in the plotter when the game ends")
+    ap.add_argument("--manual", action="store_true",
+                    help="plot the instruction sheet (English) instead of playing; no gamepad needed")
     ap.add_argument("--list", action="store_true", help="show gamepad input, do not connect")
     args = ap.parse_args()
     if args.list:
         list_gamepads(args.pad)
+    elif args.manual:
+        plot_manual(args)
     else:
         play(args)
 

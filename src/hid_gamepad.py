@@ -10,7 +10,9 @@ directions (see --list in explorer_client.py):
     byte 0, 1  left stick x, y as signed bytes, rest 0, up = negative
     byte 4     low nibble: d-pad, 0 = released, 1 = up, then clockwise
                (2 up-right, 3 right, ... 7 left, 8 up-left);
-               high nibble: the four face buttons, used as fire
+               high nibble: the four face buttons. 0x80 is taken to be
+               button 4 (fire) and 0x40 button 3 (overview), the usual order
+               on these pads (0x10 = button 1). Check with --list.
     byte 5     more buttons (not used)
 
 Install: .venv/bin/pip install hidapi
@@ -20,7 +22,7 @@ import math
 
 # (vendor id, product id) -> report layout
 KNOWN_PADS = {
-    (0x07B5, 0x0312): {"x": 0, "y": 1, "hat": 4, "buttons": (4, 0xF0)},
+    (0x07B5, 0x0312): {"x": 0, "y": 1, "hat": 4, "buttons": (4, 0x80), "view": (4, 0x40)},
 }
 
 DEADZONE = 64  # of 128: stick must be pushed about half way
@@ -53,6 +55,12 @@ def report_key(report, layout):
 def report_fire(report, layout):
     """True while one of the buttons is held."""
     index, mask = layout["buttons"]
+    return bool(report) and bool(report[index] & mask)
+
+
+def report_view(report, layout):
+    """True while one of the overview buttons is held."""
+    index, mask = layout["view"]
     return bool(report) and bool(report[index] & mask)
 
 
@@ -92,6 +100,9 @@ class HidPad:
 
     def fire(self):
         return report_fire(self.read(), self.layout)
+
+    def view(self):
+        return report_view(self.read(), self.layout)
 
     def close(self):
         self.dev.close()

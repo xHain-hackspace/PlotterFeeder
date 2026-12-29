@@ -60,21 +60,23 @@ The game runs on a laptop (macOS or Linux, Python 3.9+). The ESP32 only passes H
 
 - **Maze.** The page is filled with hexagons (edge length 17 mm, about 43 of them on A4). Each edge between two hexagons is a wall or a passage. There is exactly one way between any two hexagons. The whole maze is generated from a random *seed* before the game starts.
 - **Fog of war.** At the start only the hexagon in the middle is drawn. Entering a hexagon draws its walls and doors. Items, the chest and monsters in the six hexagons around it are drawn too, even behind walls, so nothing stays hidden in a hexagon you walked around.
-- **Doors and keys.** Two doors lie on the way to the chest, marked with a circle and a triangle. Each opens with the key whose handle has the same shape. Walk into the door with the key in the inventory and it opens.
-- **Monsters.** Two ghosts: one blocks the way to the chest, the other one guards a side branch. Walking into a monster costs a heart (once per push, not while you keep pushing).
-- **Fight.** You need the sword. Stand in the hexagon next to the monster and press a button: the pen jumps to random spots around the monster, staying 0.7 s on each, as in the dart game. Press the button again while the pen is on the monster to beat it. A miss costs nothing, but every fifth miss costs a heart. Moving the stick steps back from the fight.
+- **Doors and keys.** Two doors lie on the way to the chest. A door is drawn as two posts in the wall with a circle or a triangle between them. Each opens with the key whose handle has the same shape. Walk into the door with the key in the inventory and it opens.
+- **Monsters.** Two ghosts: one blocks the way to the chest, the other one guards a side branch. Without the sword, walking into a monster costs a heart (once per push, not while you keep pushing).
+- **Fight.** With the sword, walking into a monster starts the fight: the pen jumps to random spots around the monster, staying 0.7 s on each, as in the dart game. Press button 4 while the pen is on the monster to beat it. A miss leaves a small cross where the pen was; every fifth miss costs a heart. Let go of the stick and move it again to step back from the fight.
+- **Hints.** Three short texts are plotted next to the hearts, each the first time it applies: `Locked door - find key` (running into a locked door), `Monster - find sword to fight` (a monster appears and you have no sword), `Fight - aim and press 4 to hit` (the first fight). Switch them off with `Config.hints`.
 - **Hearts.** You have three. With none left the game is over.
 - **Goal.** Reach the treasure chest. It lies as far from the start as the maze allows, behind both doors and the monster.
 - **Always solvable.** The generator places everything in the order you need it (key O, door O, sword, monster, key T, door T, chest) and then plays the maze by its own rules as a check before the game starts.
 
-Nothing is ever erased, so every change adds ink: a picked-up item, a used key, a lost heart and a beaten monster are crossed out, an opened door gets a stroke through it. The strip at the bottom of the page holds the inventory box (left), the three hearts and at the end the result: `TREASURE FOUND 4:12  seed 123456` or `GAME OVER  seed 123456`. With the seed you can replay the same maze.
+Nothing is ever erased, so every change adds ink: a picked-up item, a used key, a lost heart and a beaten monster are crossed out, an opened door gets a stroke through it. The strip at the bottom of the page holds the inventory box (left), the three hearts, the hints and at the end the result: `TREASURE FOUND 4:12  seed 123456` or `GAME OVER  seed 123456`. With the seed you can replay the same maze.
 
 ### Controls
 
 | | Gamepad | Keyboard (`--keyboard`) |
 |---|---|---|
 | Move | d-pad or left stick, 8 directions | `w` `a` `s` `d` |
-| Fight / strike / start the next game | any button | `f` or space |
+| Strike in a fight / start the next game | button 4 | `f` or space |
+| Overview: the pen moves to a corner while held, so the whole page can be seen | hold button 3 | hold `v` |
 | Quit | Ctrl-C in the terminal | `q` |
 
 The player slides along slanted walls, so holding one direction gets you through most passages. Quitting puts the pen away and does not eject the page.
@@ -129,6 +131,7 @@ The client waits until the plotter is ready and tells you what is missing (cover
 | `--no-eject` | keep the page in the plotter when a game ends |
 | `--host H`, `--port P` | plotter address (default `192.168.4.1`, port `1337`); use `--host harryplotter` in station mode |
 | `--dry-run FILE` | no plotter: write the HPGL to `FILE` |
+| `--manual` | plot the instruction sheet (English, one page) instead of playing; no gamepad needed |
 | `--list` | show what the gamepad sends, without connecting |
 | `--pad N` | use the N-th gamepad (pygame only) |
 
@@ -139,11 +142,20 @@ Try it without a plotter and look at the result:
 .venv/bin/python src/hpgl_preview.py /tmp/walk.hpgl walk.png
 ```
 
+### Instruction sheet
+
+`explorer_client.py --manual` plots one page for people who have not played before, with the essentials only: six lines, each a symbol and one short sentence (move, key and door, sword and monster, fight, hearts, chest). The text is in [src/manual.py](src/manual.py). It uses the plotter's own characters (`LB`) with `SI` for the size, which applies to that page only. Preview it without a plotter:
+
+```sh
+.venv/bin/python src/explorer_client.py --manual --dry-run /tmp/manual.hpgl
+.venv/bin/python src/hpgl_preview.py /tmp/manual.hpgl manual.png --no-travel --scale 0.2
+```
+
 ### Gamepads
 
 The client reads gamepads in two ways:
 
-- **pygame (SDL).** Works with nearly every gamepad on Linux and with most on macOS. D-pad (hat or axes 0/1) and left stick move, any button fires.
+- **pygame (SDL).** Works with nearly every gamepad on Linux and with most on macOS. D-pad (hat or axes 0/1) and left stick move, button 4 strikes, button 3 shows the overview (`FIRE_BUTTON`, `VIEW_BUTTON` in `explorer_client.py`, if your pad numbers them differently).
 - **HID directly** ([src/hid_gamepad.py](src/hid_gamepad.py), needs `hidapi`). For pads that SDL does not list on macOS. Known so far: `07b5:0312` "USB Game Controllers".
 
 Which one is used:
@@ -182,7 +194,7 @@ gamepad -> explorer_client.py -> hexplore.py (game logic, no I/O)
   - *Status:* `ESC.O` is answered at once, even when the plotter holds all HPGL (cover open, no paper). The client uses it to tell the player what is wrong.
   - Send one query at a time and wait for its reply; several queries in one packet lose replies.
 - **[src/explorer_client.py](src/explorer_client.py)** reads the input, runs the game loop (one step every 60 ms while a direction is held), runs the fight and starts game after game.
-- The game only sends `SP`, `PU`, `PD`, `LB` and, between games, `IN` and `PG`, plus the queries `OA`, `OH`, `OI` and `ESC.O`. It never sends instructions that change the plotter's stored configuration.
+- The game only sends `SP`, `PU`, `PD`, `LB` (the instruction sheet also `SI`) and, between games, `IN` and `PG`, plus the queries `OA`, `OH`, `OI` and `ESC.O`. It never sends instructions that change the plotter's stored configuration.
 - The plot area comes from the plotter (`OH;`), so the maze fits the loaded paper. The same seed gives a different maze on a different page size.
 
 ### Tuning
@@ -209,7 +221,7 @@ gamepad -> explorer_client.py -> hexplore.py (game logic, no I/O)
 The tests cover the hexagon math, the generator (600 seeds are checked for solvability, a bot plays 150 mazes to the end, another one does it with the eight gamepad directions only), the rules (walls, doors, hearts, fight), the gamepad report decoding and the connection against an imitated ESP32. They also write a played and a fully revealed maze to `/tmp/hexplore_demo.hpgl` and `/tmp/hexplore_full.hpgl` for `hpgl_preview.py`.
 
 - [src/probe_feedback.py](src/probe_feedback.py) checks what comes back from the plotter over port 1337 and writes a report to `/tmp`. The pen stays up. Use it first when the game does not get answers.
-- [src/hpgl_preview.py](src/hpgl_preview.py) renders HPGL (`PU`/`PD`) to a PNG; needs Pillow.
+- [src/hpgl_preview.py](src/hpgl_preview.py) renders HPGL (`PU`/`PD`, text with `LB`/`SI`) to a PNG; needs Pillow. Text is drawn with a monospace font at the plotter's spacing, so it shows the room it takes, not the exact letter shapes.
 
 ### Troubleshooting
 
