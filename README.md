@@ -18,7 +18,9 @@ When pressing one of the 5 input buttons, data is sent from flash to the plotter
 
 Clients can send HPGL data to the plotter via Wifi. The plotter can operate in two modes: Access Point and Station mode. You can switch between these modes by setting `WIFI_MODE` in [src/main.cpp](src/main.cpp#L33).
 
-Access point mode is currently being used as the default. In access point mode, the plotter opens its own WiFi access point. The corresponding settings are defined in [src/main.cpp](src/main.cpp#L34-L38). With standard settings, you should be able to connect to "xHain Plotter" with password "plotterpassword". You will need to give yourself a static IP of e.g. `192.168.4.42`, as there is no DHCP implemented. Once connected, use [src/send_HPGL_wifi.py](src/send_HPGL_wifi.py) to send data to the plotter. The data will simply be handed over to the plotter as-is. Thus, you can send any valid HPGL commands. For testing, try absolute positioning commands and see if the plotter moves. E.g. use a text file with `PA 0,0;PA 1000,1000;` as input or generate data from some simple graphic in Inkscape. This is also a good way to quickly test your own HPGL code.
+Access point mode is currently being used as the default. In access point mode, the plotter opens its own WiFi access point. The corresponding settings are defined in [src/main.cpp](src/main.cpp#L34-L38). With standard settings, you should be able to connect to "harryplotter" with password "plotterharry" (`AP_SSID`/`AP_PASSWORD` in src/main.cpp). You will need to give yourself a static IP of e.g. `192.168.4.42`, as there is no DHCP implemented. Once connected, use [src/send_HPGL_wifi.py](src/send_HPGL_wifi.py) to send data to the plotter. The data will simply be handed over to the plotter as-is. Thus, you can send any valid HPGL commands. For testing, try absolute positioning commands and see if the plotter moves. E.g. use a text file with `PA 0,0;PA 1000,1000;` as input or generate data from some simple graphic in Inkscape. This is also a good way to quickly test your own HPGL code.
+
+The plotter answers over the same connection: after each chunk of data the ESP32 replies `OK` once the data has been handed to the plotter (not drawn yet). Replies to HPGL output instructions such as `OA;` (pen position), `OS;` (status), `OE;` (error) or `OI;` (model) are passed back as lines ending in `\r`. `OA;` is only answered after everything sent before it has been drawn, so a client can use it to wait for the plotter. [src/probe_feedback.py](src/probe_feedback.py) shows everything that comes back.
 
 In station mode, the plotter will connect to an existing WiFi network. You can configure the corresponding SSID and password using the settings in [src/main.cpp](src/main.cpp#L34-L36). Once the plotter is connected, any other client inside the network can use [src/send_HPGL_wifi.py](src/send_HPGL_wifi.py) to send data as mentioned above.
 
@@ -29,6 +31,194 @@ The setup for this is the same as for [Plot via WiFi](#plot-via-wifi). You can u
 ### Play Games
 
 Buttons can also trigger games if configured so in [src/main.cpp](src/main.cpp). Instead of calling `send_buffered()` to send data from flash to the plotter, a game can be run when the corresponding button is pressed. `dart_game()` is a game where the plotter will draw a target and then rapidly move the pen randomly and when the user presses the button again, an arrow is 'shot' (=drawn) at the current position. The user can then 'shoot' a few more arrows and finally the achieved total score will be plotted and the paper ejected.
+
+### Hex Explorer
+
+A maze game played on the plotter with a gamepad. It runs on a laptop and only sends HPGL to the plotter over WiFi; see [Hex Explorer](#hex-explorer-1) below for everything about it.
+
+### Firmware update over WiFi (OTA)
+
+After the first flash over USB, new firmware can be uploaded over WiFi. Boot with WiFi on (button 1 joins the network, button 2 opens the access point) and wait until the LEDs swipe: updates are only accepted while the plotter is idle, not while it plots or a client is connected. During the upload the LEDs fill up as a progress bar, then the ESP32 reboots.
+
+Set `OTA_PASSWORD` in `src/wifi_password.h` (see the example file), then:
+
+```sh
+export PLOTTER_OTA_PASSWORD='<your OTA_PASSWORD>'
+pio run -e ota -t upload                              # station mode, finds harryplotter.local
+pio run -e ota -t upload --upload-port 192.168.4.1   # access point mode
+```
+
+Without `OTA_PASSWORD` the firmware accepts updates from anyone on the network and prints a warning on the serial console.
+
+## Hex Explorer
+
+A maze game on paper. The raised pen is the player: you steer it with a gamepad through a maze that the plotter draws piece by piece as you explore it. Find the keys, open the doors, take the sword, beat the monster and reach the treasure chest. When a game ends, the page is ejected as a souvenir and the next game starts on a fresh page.
+
+The game runs on a laptop (macOS or Linux, Python 3.9+). The ESP32 only passes HPGL through, so changing the game needs no flashing.
+
+### The game
+
+- **Maze.** The page is filled with hexagons (edge length 17 mm, about 43 of them on A4). Each edge between two hexagons is a wall or a passage. There is exactly one way between any two hexagons. The whole maze is generated from a random *seed* before the game starts.
+- **Fog of war.** At the start only the hexagon in the middle is drawn. Entering a hexagon draws its walls and doors. Items, the chest and monsters in the six hexagons around it are drawn too, even behind walls, so nothing stays hidden in a hexagon you walked around.
+- **Doors and keys.** Two doors lie on the way to the chest, marked with a circle and a triangle. Each opens with the key whose handle has the same shape. Walk into the door with the key in the inventory and it opens.
+- **Monsters.** Two ghosts: one blocks the way to the chest, the other one guards a side branch. Walking into a monster costs a heart (once per push, not while you keep pushing).
+- **Fight.** You need the sword. Stand in the hexagon next to the monster and press a button: the pen jumps to random spots around the monster, staying 0.7 s on each, as in the dart game. Press the button again while the pen is on the monster to beat it. A miss costs nothing, but every fifth miss costs a heart. Moving the stick steps back from the fight.
+- **Hearts.** You have three. With none left the game is over.
+- **Goal.** Reach the treasure chest. It lies as far from the start as the maze allows, behind both doors and the monster.
+- **Always solvable.** The generator places everything in the order you need it (key O, door O, sword, monster, key T, door T, chest) and then plays the maze by its own rules as a check before the game starts.
+
+Nothing is ever erased, so every change adds ink: a picked-up item, a used key, a lost heart and a beaten monster are crossed out, an opened door gets a stroke through it. The strip at the bottom of the page holds the inventory box (left), the three hearts and at the end the result: `TREASURE FOUND 4:12  seed 123456` or `GAME OVER  seed 123456`. With the seed you can replay the same maze.
+
+### Controls
+
+| | Gamepad | Keyboard (`--keyboard`) |
+|---|---|---|
+| Move | d-pad or left stick, 8 directions | `w` `a` `s` `d` |
+| Fight / strike / start the next game | any button | `f` or space |
+| Quit | Ctrl-C in the terminal | `q` |
+
+The player slides along slanted walls, so holding one direction gets you through most passages. Quitting puts the pen away and does not eject the page.
+
+### What you need
+
+- The PlotterFeeder with the firmware from this branch (port 1337 has to forward the plotter's replies, see [Plot via WiFi](#plot-via-wifi)).
+- An HP 7550A (or another HPGL plotter that answers `OA;`, `OH;`, `OI;` and `ESC.O`), in REMOTE, with paper loaded and a pen in stall 1. For the automatic page eject at the end of a game the plotter's automatic paper feed has to be on; otherwise use `--no-eject`.
+- A laptop with Python 3.9+ and a USB gamepad (or just the keyboard).
+
+### Setup
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+Boot the ESP32 and press **button 2** while LEDs 1-3 are lit: it opens the WiFi `harryplotter` (password `plotterharry`, see `AP_SSID`/`AP_PASSWORD` in [src/main.cpp](src/main.cpp)). There is no DHCP, so the laptop needs a fixed address.
+
+macOS:
+
+```sh
+networksetup -setairportnetwork en0 harryplotter plotterharry
+networksetup -setmanual Wi-Fi 192.168.4.42 255.255.255.0 192.168.4.1
+# back to normal afterwards:
+networksetup -setdhcp Wi-Fi
+```
+
+Linux (NetworkManager):
+
+```sh
+nmcli device wifi connect harryplotter password plotterharry
+nmcli connection modify harryplotter ipv4.method manual ipv4.addresses 192.168.4.42/24
+nmcli connection up harryplotter
+```
+
+Then start the game:
+
+```sh
+.venv/bin/python src/explorer_client.py
+```
+
+The client waits until the plotter is ready and tells you what is missing (cover open, no paper, VIEW state).
+
+### Options
+
+| Option | Effect |
+|---|---|
+| `--keyboard` | play with the keyboard in the terminal instead of a gamepad |
+| `--once` | stop after one game (default: game after game) |
+| `--seed N` | use maze `N` for the first game |
+| `--no-eject` | keep the page in the plotter when a game ends |
+| `--host H`, `--port P` | plotter address (default `192.168.4.1`, port `1337`); use `--host harryplotter` in station mode |
+| `--dry-run FILE` | no plotter: write the HPGL to `FILE` |
+| `--list` | show what the gamepad sends, without connecting |
+| `--pad N` | use the N-th gamepad (pygame only) |
+
+Try it without a plotter and look at the result:
+
+```sh
+.venv/bin/python src/explorer_client.py --keyboard --once --dry-run /tmp/walk.hpgl
+.venv/bin/python src/hpgl_preview.py /tmp/walk.hpgl walk.png
+```
+
+### Gamepads
+
+The client reads gamepads in two ways:
+
+- **pygame (SDL).** Works with nearly every gamepad on Linux and with most on macOS. D-pad (hat or axes 0/1) and left stick move, any button fires.
+- **HID directly** ([src/hid_gamepad.py](src/hid_gamepad.py), needs `hidapi`). For pads that SDL does not list on macOS. Known so far: `07b5:0312` "USB Game Controllers".
+
+Which one is used:
+
+- **macOS:** a pad known to `hid_gamepad.py` is read over HID, every other pad over pygame.
+- **Linux:** pygame first. The kernel's joystick driver handles these pads, and reading `/dev/input/js*` and `/dev/input/event*` needs no extra permission on common desktop distributions (the logged-in user gets access; otherwise add yourself to the `input` group). HID is only the fallback if pygame finds no pad.
+
+Check your pad with `.venv/bin/python src/explorer_client.py --list`: every direction should print `direction: w` (or `a`, `s`, `d`, diagonals like `wd`).
+
+Reading a pad over HID on Linux needs access to its `/dev/hidraw*` device. If you want that, add a udev rule, for the known pad:
+
+```sh
+echo 'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="07b5", ATTRS{idProduct}=="0312", TAG+="uaccess"' \
+  | sudo tee /etc/udev/rules.d/70-plotter-gamepad.rules
+sudo udevadm control --reload && sudo udevadm trigger
+```
+
+To add another pad to `hid_gamepad.py`: read its raw reports with `hidapi` while pressing each direction and button (`hid.device().open(vendor, product)`, then `read(64)` in a loop), work out which bytes hold stick, d-pad and buttons, and add the vendor/product id with that layout to `KNOWN_PADS`. `--list` then shows the raw reports and the decoded direction.
+
+The Linux path has not been tested on a Linux machine yet; the macOS path is the one used at the plotter.
+
+### How it works
+
+```
+gamepad -> explorer_client.py -> hexplore.py (game logic, no I/O)
+                |                    |  HPGL strings
+                v                    v
+           plotter_link.py  --TCP 1337-->  ESP32  --RS232-->  plotter
+                             <-- OK / replies --
+```
+
+- **[src/hexplore.py](src/hexplore.py)** holds the maze generator and the rules. It knows nothing about plotters or gamepads: it gets a direction per tick and writes HPGL to a `pen` object with `send(hpgl)` and `sync()`. That makes it testable and lets `--dry-run` write a file.
+- **[src/plotter_link.py](src/plotter_link.py)** talks to port 1337. The ESP32 answers `OK` for each piece of data it handed to the plotter and passes the plotter's replies back as lines ending in `\r`.
+  - *Sync:* the plotter answers `OA;` only after everything before it has been drawn. The game sends `OA;` after each drawing and waits, so the player cannot run ahead of the pen.
+  - *Flow control:* while the plotter's buffer is full the ESP32 stops reading and TCP holds the sender back.
+  - *Status:* `ESC.O` is answered at once, even when the plotter holds all HPGL (cover open, no paper). The client uses it to tell the player what is wrong.
+  - Send one query at a time and wait for its reply; several queries in one packet lose replies.
+- **[src/explorer_client.py](src/explorer_client.py)** reads the input, runs the game loop (one step every 60 ms while a direction is held), runs the fight and starts game after game.
+- The game only sends `SP`, `PU`, `PD`, `LB` and, between games, `IN` and `PG`, plus the queries `OA`, `OH`, `OI` and `ESC.O`. It never sends instructions that change the plotter's stored configuration.
+- The plot area comes from the plotter (`OH;`), so the maze fits the loaded paper. The same seed gives a different maze on a different page size.
+
+### Tuning
+
+| What | Where | Default |
+|---|---|---|
+| Hexagon size | `Config.tile_size` in `hexplore.py` | 675 (17 mm); smaller = bigger maze |
+| Walking speed | `Config.step` in `hexplore.py`, `TICK` in `explorer_client.py` | 100 units per 60 ms, about 4 cm/s |
+| Number of monsters | `Config.monsters` | 2 |
+| Hearts | `Config.hearts` | 3 |
+| Misses per heart | `Config.misses_per_heart` | 5 |
+| Fight: time per spot | `FIGHT_TICK` in `explorer_client.py` | 0.7 s |
+| Fight: how far the pen jumps, hit zone | `Config.fight_spread`, `Config.hit_radius` (in hexagon radii) | 1.1, 0.45 |
+| Maze character | `Config.branching` | 0.3 (0 = long corridors, 1 = many dead ends) |
+
+40 plotter units are 1 mm.
+
+### Tests and tools
+
+```sh
+.venv/bin/python -m unittest discover -s test/py
+```
+
+The tests cover the hexagon math, the generator (600 seeds are checked for solvability, a bot plays 150 mazes to the end, another one does it with the eight gamepad directions only), the rules (walls, doors, hearts, fight), the gamepad report decoding and the connection against an imitated ESP32. They also write a played and a fully revealed maze to `/tmp/hexplore_demo.hpgl` and `/tmp/hexplore_full.hpgl` for `hpgl_preview.py`.
+
+- [src/probe_feedback.py](src/probe_feedback.py) checks what comes back from the plotter over port 1337 and writes a report to `/tmp`. The pen stays up. Use it first when the game does not get answers.
+- [src/hpgl_preview.py](src/hpgl_preview.py) renders HPGL (`PU`/`PD`) to a PNG; needs Pillow.
+
+### Troubleshooting
+
+- **`plotter not ready: cover is open` / `no paper loaded` / `in VIEW state`:** fix it at the plotter, the client continues by itself.
+- **No answer from the plotter at all:** run `src/probe_feedback.py --quick`. Only `OK` and no replies means the ESP32 runs an older firmware or the plotter's data-out line is not connected.
+- **Connection refused or timeout:** is the laptop in the `harryplotter` WiFi with a `192.168.4.x` address? The ESP32 serves one client at a time; reset it if an earlier client is stuck.
+- **`No gamepad found`:** check `--list`. On macOS the terminal may need permission under Privacy & Security > Input Monitoring.
+- **The page is not ejected:** the plotter needs its automatic paper feed; with manual feed take the page out yourself and use `--no-eject`.
+- **The next game does not start after the eject:** the plotter waits for a new page.
 
 ## Testing Plotters via USB-Serial Adapters
 

@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""Hex explorer: a maze game on the plotter, played with a gamepad or the keyboard.
+
+Find the keys, open the doors, get the sword, beat the monster, reach the
+chest. The maze is drawn hexagon by hexagon as you explore it. When a game is
+over the page is ejected and, after a button press, the next game starts on a
+new page with a new maze.
+
+The game runs here on the laptop (game logic in hexplore.py). The plotter only
+gets HPGL over the PlotterFeeder's WiFi port 1337; after drawing, the client
+waits for the plotter (OA;) before the player can move on.
+
+Controls: d-pad or left stick / w a s d = move, any button / f or space =
+fight (next to a monster, with the sword: press again while the pen is on the
+monster) and start the next game, q or Ctrl-C = quit.
+
+usage:
+  explorer_client.py                       # gamepad, game after game
+  explorer_client.py --keyboard            # keyboard in the terminal
+  explorer_client.py --once                # stop after one game
+  explorer_client.py --host harryplotter   # plotter in station mode
+  explorer_client.py --seed 42             # first game with this maze
+  explorer_client.py --keyboard --dry-run /tmp/walk.hpgl   # no plotter, write HPGL to a file
+  explorer_client.py --list                # show gamepad input, no network
+Works on macOS and Linux. Gamepad: pygame (or pygame-ce), or hidapi for the pads
+known to hid_gamepad.py. See the README for setup. Render a dry run with hpgl_preview.py.
+"""
+import argparse
+import os
+import random
+import select
+import sys
+import time
+
+import hexplore
+import hid_gamepad
+from plotter_link import PlotterLink, PlotterTimeout
+
+TICK = 0.06  # seconds per movement step while a direction is held
+DEADZONE = 0.5  # stick must be pushed this far to count
+KEY_HOLD = 0.3  # keyboard: a key press counts as held this long
+FIGHT_TICK = 0.7  # seconds the pen stays on each spot while fighting (dart game: 0.25)
+
+KEY_DIRS = {"w": hexplore.UP, "s": hexplore.DOWN, "a": hexplore.LEFT, "d": hexplore.RIGHT,
+            "wd": hexplore.UP_RIGHT, "wa": hexplore.UP_LEFT, "sd": hexplore.DOWN_RIGHT, "sa": hexplore.DOWN_LEFT}
+
+
+# --- input
+
+def open_gamepad(index):
+    os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
+    os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+    import pygame
+
+    pygame.init()
+    pygame.joystick.init()
+    # on macOS gamepads can show up only after a few event pumps
+    for _ in range(20):
+        if pygame.joystick.get_count() > index:
+            break
+        pygame.event.pump()
+        time.sleep(0.05)
+    if pygame.joystick.get_count() <= index:
+        sys.exit("No gamepad found. Is it plugged in? Try --list, or play with --keyboard.")
+    pad = pygame.joystick.Joystick(index)
+    pad.init()
+    print(f"Gamepad: {pad.get_name()} ({pad.get_numaxes()} axes, "
+          f"{pad.get_numhats()} hats, {pad.get_numbuttons()} buttons)")
+    return pygame, pad
+
+
+def gamepad_key(pygame, pad):
+    """Current direction: 'w'/'a'/'s'/'d', a diagonal like 'wd', or 'x'.
+    D-pad wins over the stick."""
+    pygame.event.pump()
+    hx = hy = 0
+    if pad.get_numhats() > 0:
+        hx, hy = pad.get_hat(0)  # hat y: +1 = up
+    if hx == 0 and hy == 0 and pad.get_numaxes() >= 2:
+        # many simple pads report the d-pad as axes 0/1; also the left stick
+        ax, ay = pad.get_axis(0), -pad.get_axis(1)  # axis y: -1 = up
+        hx = (ax >= DEADZONE) - (ax <= -DEADZONE)
+        hy = (ay >= DEADZONE) - (ay <= -DEADZONE)
+    return (("w" if hy > 0 else "s" if hy < 0 else "") + ("d" if hx > 0 else "a" if hx < 0 else "")) or "x"
+
+
+def with_fire(direction, fire):
+    """Combine a direction function and a button function into one key function:
+    'f' once per button press, else the direction."""
+    held = [False]
+
+    def get_key():
+        now = fire()
+        pressed, held[0] = now and not held[0], now
+        return "f" if pressed else direction()
+
+    return get_key
+
+
+def open_hid_pad(quiet=False):
+    """A pad known to hid_gamepad.py, or None (not connected, hidapi missing, no permission)."""
+    found = hid_gamepad.find_pad()
+    if not found:
+        return None
+    vendor, product, name = found
+    try:
+        pad = hid_gamepad.HidPad(vendor, product)
+    except OSError as e:
+        if not quiet:
+            print(f"Gamepad {name} found over HID but it cannot be opened ({e}). "
+                  "On Linux this needs a udev rule, see the README.")
+        return None
+    print(f"Gamepad (HID): {name} ({vendor:04x}:{product:04x})")
+    pad.key()  # flush queued reports
+    return pad
+
+
+def pygame_pad_available(index):
+    try:
+        os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+        import pygame
+    except ImportError:
+        return False
+    pygame.init()
+    pygame.joystick.init()
+    for _ in range(20):
+        if pygame.joystick.get_count() > index:
+            return True
+        pygame.event.pump()
+        time.sleep(0.05)
+    return False
+
+
+def open_pad_input(index):
+    """Gamepad as a function returning a direction ('w', 'wd', ... 'x'), or 'f' when a
+    button gets pressed.
+
+    macOS: SDL (pygame) does not list some simple pads at all, so the pads known to
+    hid_gamepad.py are read over HID first. Linux: the kernel's joystick driver handles
+    them and pygame needs no extra permissions, so pygame goes first and HID is the fallback."""
+    hid_first = sys.platform == "darwin"
+    pad = open_hid_pad() if hid_first else None
+    if pad is None and (hid_first or pygame_pad_available(index)):
+        pygame, pg_pad = open_gamepad(index)
+        return with_fire(lambda: gamepad_key(pygame, pg_pad),
+                         lambda: any(pg_pad.get_button(i) for i in range(pg_pad.get_numbuttons())))
+    if pad is None:
+        pad = open_hid_pad()
+    if pad is None:
+        sys.exit("No gamepad found. Is it plugged in? Try --list, or play with --keyboard.")
+    return with_fire(pad.key, pad.fire)
+
+
+def list_hid_pad(vendor, product, name):
+    pad = hid_gamepad.HidPad(vendor, product)
+    print(f"Gamepad (HID): {name} ({vendor:04x}:{product:04x})")
+    print("Move the d-pad/stick and press buttons, Ctrl-C to stop.")
+    last_r, last_d = None, None
+    try:
+        while True:
+            r = pad.read()
+            if r != last_r:
+                print("report:", r)
+                last_r = r
+            d = (hid_gamepad.report_key(r, pad.layout), hid_gamepad.report_fire(r, pad.layout))
+            if d != last_d:
+                print("direction:", d[0], "+ fire" if d[1] else "")
+                last_d = d
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        pass
+
+
+def list_gamepads(index):
+    found = hid_gamepad.find_pad()
+    if found and (sys.platform == "darwin" or not pygame_pad_available(index)):
+        list_hid_pad(*found)
+        return
+    pygame, pad = open_gamepad(index)
+    print("Move the d-pad/stick and press buttons, Ctrl-C to stop.")
+    last = None
+    try:
+        while True:
+            for e in pygame.event.get():
+                if e.type == pygame.JOYAXISMOTION and abs(e.value) < 0.2:
+                    continue
+                if e.type in (pygame.JOYAXISMOTION, pygame.JOYHATMOTION, pygame.JOYBUTTONDOWN):
+                    print(pygame.event.event_name(e.type), e.dict)
+            d = gamepad_key(pygame, pad)
+            if d != last:
+                print("direction:", d)
+                last = d
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        pass
+
+
+class Keyboard:
+    """w/a/s/d from the terminal. Terminals only report presses, so a press
+    counts as held for KEY_HOLD seconds; key repeat keeps it going."""
+
+    def __init__(self):
+        import termios
+        import tty
+
+        self.termios = termios
+        self.fd = sys.stdin.fileno()
+        self.saved = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+        self.key, self.until = "x", 0.0
+
+    def restore(self):
+        self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.saved)
+
+    def flush(self):
+        """Forget keys pressed while the plotter was busy."""
+        self.termios.tcflush(self.fd, self.termios.TCIFLUSH)
+        self.key = "x"
+
+    def key_now(self):
+        while select.select([sys.stdin], [], [], 0)[0]:
+            ch = sys.stdin.read(1).lower()
+            if ch in "wasd":
+                self.key, self.until = ch, time.time() + KEY_HOLD
+            elif ch == "q":
+                return "q"
+            elif ch in "f ":
+                self.key = "x"
+                return "f"
+            else:
+                self.key = "x"
+        return self.key if time.time() < self.until else "x"
+
+
+# --- output
+
+class FilePen:
+    """--dry-run: write the HPGL to a file instead of a plotter."""
+
+    def __init__(self, path):
+        self.f = open(path, "w")
+        self.path = path
+
+    def area(self):
+        return None  # keep the default page
+
+    def send(self, hpgl):
+        self.f.write(hpgl)
+        self.f.flush()
+
+    def sync(self):
+        pass
+
+    def finish(self, eject):
+        self.f.write("PU;SP0;" + ("PG;" if eject else ""))
+        self.f.flush()
+
+    def close(self):
+        self.f.close()
+
+
+class PlotterPen:
+    def __init__(self, host, port):
+        print(f"Connecting to {host}:{port} ...")
+        self.link = PlotterLink(host, port)
+
+    def area(self):
+        """Wait for a page, reset the plotter to its defaults and return the plot area."""
+        print("Plotter:", self.link.hello())
+        self.link.send("IN;")  # defaults (absolute coordinates, pen up); changes no stored settings
+        return self.link.hard_clip()
+
+    def send(self, hpgl):
+        self.link.send(hpgl)
+
+    def sync(self):
+        t = time.time()
+        print("  plotter drawing ...", end="", flush=True)
+        self.link.sync()
+        print(f" done ({time.time() - t:.1f}s)")
+
+    def finish(self, eject):
+        """End of a game: put the pen away, wait until everything is drawn, eject the page."""
+        self.link.send("PU;SP0;")
+        try:
+            self.link.sync(timeout=60)
+            if eject:
+                print("Ejecting the page.")
+                self.link.send("PG;")  # page feed; needs the plotter's automatic paper feed
+                self.link.status()  # answered at once: the ESP32 has passed the PG on
+        except (PlotterTimeout, OSError, ValueError):
+            pass
+
+    def close(self):
+        self.link.close()
+
+
+# --- game loop
+
+def play(args):
+    """Game after game until the player quits."""
+    # input first, so a missing gamepad shows up before anything is plotted
+    if args.keyboard:
+        kb = Keyboard()
+        get_key, flush = kb.key_now, kb.flush
+    else:
+        get_key, flush, kb = open_pad_input(args.pad), (lambda: None), None
+
+    pen = None
+    try:
+        pen = FilePen(args.dry_run) if args.dry_run else PlotterPen(args.host, args.port)
+        if args.dry_run:
+            print(f"Dry run, writing HPGL to {args.dry_run}")
+        print("w/a/s/d = move, f or space = fight, q = quit." if kb else
+              "D-pad or left stick = move, button = fight, Ctrl-C = quit.")
+        seed = args.seed
+        games = 0
+        while True:
+            cfg = hexplore.Config(seed=seed if seed is not None else random.getrandbits(32))
+            seed = None  # --seed is for the first game only
+            area = pen.area()
+            if area:
+                cfg.xmin, cfg.ymin, cfg.xmax, cfg.ymax = area
+            games += 1
+            print(f"\nGame {games}: seed {cfg.seed}, area {cfg.xmin:.0f},{cfg.ymin:.0f} - {cfg.xmax:.0f},{cfg.ymax:.0f}")
+            over = play_one(cfg, pen, get_key, flush)
+            pen.finish(eject=bool(over) and not args.no_eject)
+            if not over or args.once:
+                break
+            print("\nPut in a new page if needed. Press the button for the next game"
+                  + (" (f or space), q to quit." if kb else ", Ctrl-C to quit."))
+            flush()
+            if not wait_for_start(get_key):
+                break
+    except KeyboardInterrupt:
+        if pen:
+            pen.finish(eject=False)
+    finally:
+        if kb:
+            kb.restore()
+        if pen:
+            pen.close()
+
+
+def wait_for_start(get_key):
+    """Wait for the fire button. False if the player quits instead."""
+    while True:
+        key = get_key()
+        if key == "f":
+            return True
+        if key == "q":
+            return False
+        time.sleep(0.02)
+
+
+def play_one(cfg, pen, get_key, flush):
+    """One game. Returns hexplore.WON, hexplore.LOST, or None if the player quit."""
+    game = hexplore.Game(cfg, pen)
+
+    def tell():
+        for m in game.messages:
+            print(">", m)
+        game.messages.clear()
+
+    try:
+        game.start()
+        flush()
+        print("Ready. Find the keys, the sword and the treasure chest.")
+        next_tick = time.time()
+        while not game.over:
+            key = get_key()
+            if key == "q":
+                break
+            if key == "f":
+                if game.can_fight():
+                    fight(game, pen, get_key)
+                    flush()
+                    next_tick = time.time()
+                tell()
+                continue
+            r = game.step(KEY_DIRS.get(key))
+            tell()
+            if r in (hexplore.NEW_TILE, hexplore.HURT):
+                flush()
+                next_tick = time.time()
+            next_tick += TICK
+            time.sleep(max(0.0, next_tick - time.time()))
+    finally:
+        print(f"Seed {cfg.seed} (replay with --seed {cfg.seed}).")
+    return game.over
+
+
+def fight(game, pen, get_key):
+    """The pen jumps around the monster; the button strikes where the pen is."""
+    print("> Fight! Hit the button while the pen is on the monster. Move to step back.")
+    while True:
+        x, y = game.fight_point()
+        pen.send(f"PU{hexplore.iround(x)},{hexplore.iround(y)};")
+        until = time.time() + FIGHT_TICK
+        while True:
+            key = get_key()
+            if key == "f":
+                r = game.strike(x, y)
+                for m in game.messages:
+                    print(">", m)
+                game.messages.clear()
+                if r in (hexplore.HIT, hexplore.LOST):
+                    return
+                break  # next spot right away
+            if key != "x":
+                game.end_fight()
+                print("> You step back.")
+                return
+            if time.time() >= until:
+                break
+            time.sleep(0.01)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--host", default="192.168.4.1", help="plotter address (default: AP mode IP)")
+    ap.add_argument("--port", type=int, default=1337)
+    ap.add_argument("--pad", type=int, default=0, help="gamepad index")
+    ap.add_argument("--keyboard", action="store_true", help="use w/a/s/d in the terminal")
+    ap.add_argument("--seed", type=int, help="maze seed for the first game (default: random)")
+    ap.add_argument("--once", action="store_true", help="stop after one game instead of starting the next")
+    ap.add_argument("--dry-run", metavar="FILE", help="no plotter: write the HPGL to FILE")
+    ap.add_argument("--no-eject", action="store_true", help="keep the page in the plotter when the game ends")
+    ap.add_argument("--list", action="store_true", help="show gamepad input, do not connect")
+    args = ap.parse_args()
+    if args.list:
+        list_gamepads(args.pad)
+    else:
+        play(args)
+
+
+if __name__ == "__main__":
+    main()

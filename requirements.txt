@@ -1,0 +1,5 @@
+# Laptop side of the hex explorer game (src/explorer_client.py). Python 3.9 or newer.
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+pygame-ce>=2.4   # gamepad (not needed with --keyboard)
+hidapi>=0.14     # gamepads that pygame does not see on macOS (src/hid_gamepad.py)
+Pillow>=9        # only for src/hpgl_preview.py

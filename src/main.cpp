@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <HardwareSerial.h>
 #include <WiFi.h>
+#include <ArduinoOTA.h>
 #include "vectors.h"
 
 //Plotter Interface
@@ -32,12 +33,16 @@
 //WiFi
 // WiFi mode is now selected via buttons in setup
 #define WIFI_SSID               "xHain"
+#define AP_SSID                 "harryplotter" //access point mode (boot button 2)
+#define AP_PASSWORD             "plotterharry"
 #include "wifi_password.h" //make sure to create wifi_password.h, see wifi_password.h.example file
 #define WIFI_INPUT_BUFFER_SIZE  255
 #define WIFI_CHANNEL            5
 #define WIFI_MAX_CONNECTIONS    1
 #define HOSTNAME                "harryplotter"
 #define LISTEN_PORT             1337
+// OTA updates: set OTA_PASSWORD in wifi_password.h to require a password (recommended)
+#define OTA_PORT                3232
 
 IPAddress local_IP(192,168,4,1);
 IPAddress gateway(192,168,4,13);
@@ -56,7 +61,7 @@ void wifi_ap() {
   Serial.println(WiFi.softAPConfig(local_IP, gateway, subnet) ? "Ready" : "Failed!");
 
   Serial.print("Setting soft-AP ... ");
-  Serial.println(WiFi.softAP(WIFI_SSID, WIFI_PASSWORD, WIFI_CHANNEL, false, WIFI_MAX_CONNECTIONS) ? "Ready" : "Failed!");
+  Serial.println(WiFi.softAP(AP_SSID, AP_PASSWORD, WIFI_CHANNEL, false, WIFI_MAX_CONNECTIONS) ? "Ready" : "Failed!");
 
   Serial.print("Soft-AP IP address = ");
   Serial.println(WiFi.softAPIP());
@@ -113,6 +118,39 @@ void leds_flash_on_off(){
   delay(500);
 }
 
+void ota_setup() {
+  ArduinoOTA.setHostname(HOSTNAME);
+  ArduinoOTA.setPort(OTA_PORT);
+#ifdef OTA_PASSWORD
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+#else
+  Serial.println("WARNING: OTA_PASSWORD not set, OTA updates are not password protected");
+#endif
+
+  ArduinoOTA.onStart([]() {
+    Serial.println("OTA update started");
+    leds_off();
+  });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    // light up the LEDs one by one as a progress bar
+    int leds[] = {LED1_PIN,LED2_PIN,LED3_PIN,LED4_PIN,LED5_PIN};
+    unsigned int lit = total ? (progress * NR_OF_LEDS) / total : 0;
+    for (unsigned int i = 0; i < NR_OF_LEDS; i++) digitalWrite(leds[i], i < lit ? HIGH : LOW);
+  });
+  ArduinoOTA.onEnd([]() {
+    Serial.println("OTA update done, rebooting");
+    leds_on();
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("OTA error %u\n", error);
+    leds_off();
+  });
+
+  ArduinoOTA.begin();
+  Serial.print("OTA ready on port ");
+  Serial.println(OTA_PORT);
+}
+
 void leds_swipe_until_user_input(){
   int leds[] = {LED1_PIN,LED2_PIN,LED3_PIN,LED4_PIN,LED5_PIN};
   int current_led=0;
@@ -120,7 +158,8 @@ void leds_swipe_until_user_input(){
 
   //do the effect
   while(!button_pressed() && !(client=wifiServer.available())){//return if pressed, or client connects, save client object
-    
+    ArduinoOTA.handle(); //OTA updates are only accepted while idle; no-op when WiFi is off
+
     //set the current led according to swipe
     if (current_swipe == 0) digitalWrite(leds[current_led],HIGH);
     else if (current_swipe == 1) digitalWrite(leds[current_led],LOW);
@@ -200,6 +239,7 @@ void print_id(){
 void autofeed_paper(){
   PlotterSerial.write("PG;");
 }
+
 
 void dart_game(){
   uint target_middle_x =5350;
@@ -327,6 +367,25 @@ void setup() {
     Serial.print("Starting TCP server on port ");
     Serial.println(LISTEN_PORT);
     wifiServer.begin();
+    ota_setup();
+  }
+}
+
+//Port 1337 feedback: replies to output instructions (OA;, OS;, OI; ...) are
+//passed on to the WiFi client. Only whole lines (ending in '\r') are sent, so a
+//reply never gets split by an "OK" acknowledgement in between.
+#define REPLY_LINE_MAX 80
+char reply_line[REPLY_LINE_MAX];
+size_t reply_line_len = 0;
+
+void forward_plotter_replies(){
+  while (PlotterSerial.available()){
+    char c = PlotterSerial.read();
+    reply_line[reply_line_len++] = c;
+    if (c == '\r' || reply_line_len == REPLY_LINE_MAX){
+      client.write((const uint8_t*)reply_line, reply_line_len);
+      reply_line_len = 0;
+    }
   }
 }
 
@@ -343,9 +402,12 @@ void loop() {
     //Check for client connection
     if (client) {
       Serial.println("Client connected");
-      leds_on();//indicate active connection      
+      leds_on();//indicate active connection
+      while (PlotterSerial.available()) PlotterSerial.read(); //drop stale plotter replies from before
+      reply_line_len = 0;
       while (client.connected()) {//while someone is connected
         delay(10); //wait for some data to arrive
+        forward_plotter_replies();
         received_data_count = 0;        
         while (client.available()>0 && received_data_count<(WIFI_INPUT_BUFFER_SIZE-1)) {//while data is available and input buffer not full
           //put available char into input buffer
@@ -369,6 +431,7 @@ void loop() {
       Serial.println("Client disconnected");
       leds_off();//indicate disconnect
     }//end if client
+
 
     //check what is pressed
     delay(50); //debounce wait for the button
